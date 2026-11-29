@@ -6,6 +6,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HomeCard } from '../feed/HomeSnapshot';
 import { youtubeLocalizedUrl } from '../player/PlaybackPreferences';
 import { NativeBrowsePage } from './NativeBrowsePage';
+import { ProxyHttp } from '../network/ProxyHttp';
 
 interface SearchFilter {
   label: string;
@@ -95,9 +96,11 @@ export struct SearchPage {
     try {
       const url = youtubeLocalizedUrl('https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=' +
         encodeURIComponent(query));
-      const response = await request.request(url, {
+      const options: http.HttpRequestOptions = {
         expectDataType: http.HttpDataType.STRING, connectTimeout: 3500, readTimeout: 4500
-      });
+      };
+      ProxyHttp.applyProxyToOptions(options, url);
+      const response = await request.request(url, options);
       if (generation === this.generation && response.responseCode === 200 && typeof response.result === 'string') {
         const result = JSON.parse(response.result) as Object[];
         const words = result[1] as string[];

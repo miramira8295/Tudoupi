@@ -12,9 +12,11 @@ import { systemShare } from '@kit.ShareKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { FRAGMENT_FIXTURE, FRAGMENT_SOURCE, FRAGMENT_VIDEO_ID, NativeControlPlayer,
   probeNativeTakeover } from '../player/NativeTakeoverProbe';
+import { ProxyHttp } from '../network/ProxyHttp';
 import { util } from '@kit.ArkTS';
 import { VideoDownload } from '../player/VideoDownload';
 import { PlaybackProgress } from '../player/PlaybackProgress';
+import { WatchHistory } from '../player/WatchHistory';
 import { DEFAULT_QUALITY, SettingChoice, STREAM_QUALITIES, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { MpvControlPlayer } from '../player/MpvControlPlayer';
 import { FragmentPlaylist } from '../player/FragmentPlaylist';
@@ -25,6 +27,7 @@ import { ShortsCounts } from '../feed/ShortsFeed';
 import { decodeWatchComments, decodeWatchDetails, readWatchComments, readWatchDetails, readWatchReplies, RelatedVideo,
   postWatchReply, requestWatchComments, toggleWatchAction, watchCommentAction, WatchCommentsPage, WatchDetails, WebComment }
   from '../player/WatchDetails';
+import { googleLanguageOf, googleTranslate } from '../player/CommentTranslate';
 import { PIP_FRAME_SCRIPT, PIP_ORIGINS } from '../player/PictureInPicture';
 import { decodePlayer, playerPage, PlayerState, READ_PLAYER } from '../player/OfficialPlayer';
 
@@ -85,7 +88,7 @@ window.videoLinkPlayer = {
 
 @Component
 export struct WatchPage {
-  @StorageProp('qtubeUiLocale') uiLocale: string = 'zh-Hans';
+  @StorageProp('qtubeUiLocale') @Watch('onUiLocaleChanged') uiLocale: string = 'zh-Hans';
   @Prop initialVideo: WatchParams;
   @Prop shortsCounts: ShortsCounts | undefined = undefined;
   @Prop @Watch('standbyChanged') standby: boolean = false;
@@ -156,10 +159,10 @@ export struct WatchPage {
   @State downloadPercent: number = 0;
   private downloadController: webview.WebviewController = new webview.WebviewController();
   private videoDownload?: VideoDownload;
-  @State comments: WebComment[] = [];
+  @State @Watch('onCommentsListChanged') comments: WebComment[] = [];
   @State commentsOpen: boolean = false;
   @State replyParent: WebComment | undefined = undefined;
-  @State replies: WebComment[] = [];
+  @State @Watch('onRepliesListChanged') replies: WebComment[] = [];
   @State repliesHasMore: boolean = false;
   @State replyDraftTo: WebComment | undefined = undefined;
   @State replyDraft: string = '';
@@ -170,6 +173,12 @@ export struct WatchPage {
   @State commentsRetry: boolean = false;
   @State commentCount: string = '';
   @State commentNotice: string = '';
+  @State commentTranslations: Record<string, string> = {};
+  private translationQueue: WebComment[] = [];
+  private translatedCommentIds: Set<string> = new Set<string>();
+  private failedCommentIds: Set<string> = new Set<string>();
+  private translationsRunning: boolean = false;
+  private translationRunId: number = 0;
 
   private transportGlass: uiMaterial.ImmersiveMaterial = new uiMaterial.ImmersiveMaterial({
     style: uiMaterial.ImmersiveStyle.ULTRA_THIN, materialColor: Color.Transparent,
@@ -216,6 +225,7 @@ export struct WatchPage {
   private playerTapTimer: number = -1;
   private pipBridgeReady: boolean = false;
   private progressStore?: PlaybackProgress;
+  private historyStore?: WatchHistory;
   private checkpointAt: number = 0;
   private requestedStart: number = 0;
   private requestedAutoplay: boolean = true;
@@ -282,6 +292,7 @@ export struct WatchPage {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     if (context && this.params?.id && !this.backgroundPlayback) {
       this.progressStore = new PlaybackProgress(context);
+      this.historyStore = new WatchHistory(context);
       if (!this.params.localPath) {
         this.commentCache = new CommentCache(context);
         this.readCommentPreview(this.params.id);
@@ -374,6 +385,7 @@ export struct WatchPage {
     this.closeRelay();
     this.stopDetails();
     this.stopComments();
+    this.resetCommentTranslations();
     clearTimeout(this.controlsTimer);
     clearTimeout(this.playerTapTimer);
   }
@@ -398,9 +410,11 @@ export struct WatchPage {
   private async loadMediaArtwork(url: string): Promise<void> {
     const request = http.createHttp();
     try {
-      const response = await request.request(url, {
+      const options: http.HttpRequestOptions = {
         expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 3500, readTimeout: 3500
-      });
+      };
+      ProxyHttp.applyProxyToOptions(options, url);
+      const response = await request.request(url, options);
       const bytes = response.result;
       if (response.responseCode !== 200 || !(bytes instanceof ArrayBuffer) || bytes.byteLength > 1024 * 1024 ||
         url !== this.artworkUrl) {
@@ -517,7 +531,97 @@ export struct WatchPage {
     }
   }
 
+  private onUiLocaleChanged(): void {
+    // 应用语言切换后旧译文失效，清空后按新目标语言重新自动翻译。
+    this.resetCommentTranslations();
+    this.syncCommentTranslations();
+  }
+
+  private onCommentsListChanged(): void {
+    this.syncCommentTranslations();
+  }
+
+  private onRepliesListChanged(): void {
+    this.syncCommentTranslations();
+  }
+
+  private resetCommentTranslations(): void {
+    this.translationRunId++;
+    this.translationQueue = [];
+    this.translationsRunning = false;
+    this.translatedCommentIds.clear();
+    this.failedCommentIds.clear();
+    this.commentTranslations = {};
+  }
+
+  private syncCommentTranslations(): void {
+    const all: WebComment[] = [];
+    if (this.replyParent) {
+      all.push(this.replyParent);
+    }
+    for (const comment of this.comments) {
+      all.push(comment);
+    }
+    for (const reply of this.replies) {
+      all.push(reply);
+    }
+    const next: Record<string, string> = {};
+    for (const comment of all) {
+      const value = this.commentTranslations[comment.id];
+      next[comment.id] = value !== undefined ? value : '';
+    }
+    this.commentTranslations = next;
+    this.scheduleCommentTranslations(all);
+  }
+
+  private scheduleCommentTranslations(list: WebComment[]): void {
+    let queued = false;
+    for (const comment of list) {
+      if (!comment.id || !comment.message.trim() || this.translatedCommentIds.has(comment.id) ||
+        this.failedCommentIds.has(comment.id) ||
+        this.translationQueue.some((item: WebComment): boolean => item.id === comment.id)) {
+        continue;
+      }
+      this.translationQueue.push(comment);
+      queued = true;
+    }
+    if (queued) {
+      this.drainTranslationQueue();
+    }
+  }
+
+  private drainTranslationQueue(): void {
+    if (this.translationsRunning) {
+      return;
+    }
+    this.translationsRunning = true;
+    const runId = this.translationRunId;
+    const target = googleLanguageOf(this.uiLocale);
+    const step = async (): Promise<void> => {
+      while (runId === this.translationRunId) {
+        const comment = this.translationQueue.shift();
+        if (!comment) {
+          break;
+        }
+        this.translatedCommentIds.add(comment.id);
+        let translated = '';
+        try {
+          translated = (await googleTranslate(comment.message, target)).text;
+        } catch (_) {
+          this.failedCommentIds.add(comment.id);
+        }
+        if (runId !== this.translationRunId) {
+          return;
+        }
+        this.commentTranslations[comment.id] = translated;
+      }
+      this.translationsRunning = false;
+    };
+    step();
+  }
+
   private openComments(): void {
+    this.failedCommentIds.clear();
     this.commentsOpen = true;
     this.replyParent = undefined;
     this.restoreComments();
@@ -533,6 +637,7 @@ export struct WatchPage {
   }
 
   private openReplies(parent: WebComment): void {
+    this.failedCommentIds.clear();
     this.stopComments();
     this.replies = [];
     this.repliesHasMore = false;
@@ -819,14 +924,17 @@ export struct WatchPage {
 
   private saveCheckpoint(force: boolean = false): void {
     const id = this.params?.id;
-    if (!id || !this.playbackStarted || this.duration <= 0 || AppStorage.get<boolean>('qtubeResumeEnabled') === false) {
+    if (!id || !this.playbackStarted || this.duration <= 0) {
       return;
     }
     const now = Date.now();
     if (force || now - this.checkpointAt >= 5000) {
       this.checkpointAt = now;
       const position = this.nativeVisible ? this.nativeControl?.currentTime() ?? this.playbackTime : this.playbackTime;
-      this.progressStore?.save(id, position, this.duration).catch(() => {});
+      if (AppStorage.get<boolean>('qtubeResumeEnabled') !== false) {
+        this.progressStore?.save(id, position, this.duration).catch(() => {});
+      }
+      this.historyStore?.record(id, this.title, this.channel, position, this.duration).catch(() => {});
     }
   }
 
@@ -935,11 +1043,21 @@ export struct WatchPage {
       this.controller.setAudioMuted(this.usesNativePlayback());
       if (fragmentMode === 'fixture') {
         this.controller.loadUrl(FRAGMENT_FIXTURE);
-      } else {
+      } else if (this.usesNativePlayback()) {
+        // The /embed/ player client is blocked for flagged exit IPs; capture
+        // fragments from the desktop watch page instead.
         const preroll = this.requestedQuality && this.requestedQuality !== 'auto' ? 22 : 3;
-        const sourceStart = this.usesNativePlayback() ? Math.max(0, start - preroll) : start;
-        this.controller.loadData(playerPage(id, this.origin, appOrigin, this.officialControls, sourceStart, autoplay,
-          this.captionsRequested, this.preferAvc, this.usesNativePlayback(), youtubeLocaleParams(),
+        const sourceStart = Math.max(0, start - preroll);
+        const height = Number.parseInt(STREAM_QUALITIES.find(
+          option => option.value === this.requestedQuality)?.label || '0') || 0;
+        const quality = this.requestedQuality && this.requestedQuality !== 'auto' ? this.requestedQuality : '';
+        this.controller.loadUrl(youtubeLocalizedUrl(EMBED_ORIGIN + '/watch?v=' + id + '&t=' +
+          Math.floor(sourceStart) + '&qtubeStart=' + start.toFixed(3) +
+          (height > 0 ? '&qtubeHeight=' + height.toString() : '') +
+          (quality ? '&qtubeQuality=' + quality : '')));
+      } else {
+        this.controller.loadData(playerPage(id, this.origin, appOrigin, this.officialControls, start, autoplay,
+          this.captionsRequested, this.preferAvc, false, youtubeLocaleParams(),
           this.requestedQuality, start), 'text/html', 'UTF-8',
           appOrigin + '/watch-player', appOrigin + '/watch-player');
       }
@@ -989,6 +1107,9 @@ export struct WatchPage {
       if (mode === 'rolling' || mode === 'audio') {
         flag = 'globalThis.qtubeRolling = true;\n';
       }
+      if (mode === 'rolling') {
+        flag += 'globalThis.qtubeWatchSource = true;\n';
+      }
       if (mode === 'audio') {
         flag += 'globalThis.qtubeAudioRelay = true;\n';
         const requests = context.resourceManager.getRawFileContentSync('audio-only-request.js');
@@ -997,6 +1118,23 @@ export struct WatchPage {
       }
       scripts.push({ script: flag + new util.TextDecoder().decodeToString(bytes), scriptRules:
         ['https://com.cex.qtube', 'https://www.youtube.com', 'http://127.0.0.1:39334'] });
+    }
+    return scripts;
+  }
+
+  private downloadScripts(): ScriptItem[] {
+    // Downloads reuse the desktop watch-page source mechanism, independent of
+    // the configured playback source: the /embed/ player client can be blocked
+    // for flagged exit IPs while /watch keeps serving AVC+AAC fragments.
+    const scripts: ScriptItem[] = [];
+    const context = this.getUIContext().getHostContext();
+    if (context) {
+      const bytes = context.resourceManager.getRawFileContentSync('fragment-probe.js');
+      scripts.push({
+        script: 'globalThis.qtubeRolling = true;\nglobalThis.qtubeWatchSource = true;\n' +
+          'window.qtubeFileDownload = true;\n' + new util.TextDecoder().decodeToString(bytes),
+        scriptRules: ['https://www.youtube.com', 'https://www.youtube-nocookie.com']
+      });
     }
     return scripts;
   }
@@ -2441,11 +2579,11 @@ export struct WatchPage {
     }
     const quality = this.supportedQualities.find(option => option.label === this.nativeVideoHeight.toString() + 'p')
       ?.value ?? '';
+    const height = Number.parseInt(STREAM_QUALITIES.find(option => option.value === quality)?.label || '0') || 0;
     try {
-      const page = playerPage(id, this.origin, 'https://com.cex.qtube', false, 0, true, false, true, true,
-        youtubeLocaleParams(), quality, 0, true);
-      this.downloadController.loadData(page, 'text/html', 'UTF-8', 'https://com.cex.qtube/watch-player',
-        'https://com.cex.qtube/watch-player');
+      this.downloadController.loadUrl(youtubeLocalizedUrl(EMBED_ORIGIN + '/watch?v=' + id +
+        '&t=0&qtubeStart=0' + (height > 0 ? '&qtubeHeight=' + height.toString() : '') +
+        (quality ? '&qtubeQuality=' + quality : '')));
       const saved = await task.save(this.downloadController, id, this.title, this.channel, (percent: number) => {
         this.downloadPercent = percent;
       });
@@ -2546,7 +2684,8 @@ export struct WatchPage {
           Text(tr('展开', this.uiLocale)).fontSize(13).fontColor($r('sys.color.ohos_id_color_text_primary'))
         }.width('100%')
         if (this.comments.length > 0) {
-          Text(this.comments[0].message).fontSize(13).lineHeight(19).fontColor($r('sys.color.ohos_id_color_text_secondary'))
+          Text(this.commentTranslations[this.comments[0].id] || this.comments[0].message)
+            .fontSize(13).lineHeight(19).fontColor($r('sys.color.ohos_id_color_text_secondary'))
             .width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }.width('100%').height('100%').padding(12).alignItems(HorizontalAlign.Start)
@@ -2613,7 +2752,7 @@ export struct WatchPage {
             Column({ space: 13 }) {
               if (this.downloadMounted) {
                 Row() {
-                  Text(this.downloadPercent >= 100 ? tr('正在保存到 Qtube', this.uiLocale) : tr('正在下载 ', this.uiLocale) + this.downloadPercent.toString() + '%')
+                  Text(this.downloadPercent >= 100 ? tr('正在保存到土豆皮', this.uiLocale) : tr('正在下载 ', this.uiLocale) + this.downloadPercent.toString() + '%')
                     .fontSize(13).fontColor(SECONDARY).layoutWeight(1)
                   Button(tr('取消', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).height(32)
                     .onClick(() => this.videoDownload?.cancel())
@@ -2687,6 +2826,10 @@ export struct WatchPage {
         }.width('100%')
         Text(comment.message).width('100%').fontSize(14).lineHeight(21).fontColor(INK)
           .copyOption(CopyOptions.LocalDevice)
+        if (this.commentTranslations[comment.id]) {
+          Text(this.commentTranslations[comment.id]).width('100%').fontSize(13).lineHeight(19)
+            .fontColor(SECONDARY).copyOption(CopyOptions.LocalDevice)
+        }
         this.commentActions(comment)
         if (!nested && !this.replyParent && comment.repliesLabel) {
           Button(comment.repliesLabel, { buttonStyle: ButtonStyleMode.TEXTUAL })
@@ -2850,12 +2993,12 @@ export struct WatchPage {
 
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
-      if (this.downloadMounted) {
-        Web({ src: '', controller: this.downloadController })
-          .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(false)
-          .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
-          .javaScriptOnDocumentStart(this.fragmentScripts())
-          .enableWebAVSession(false)
+       if (this.downloadMounted) {
+         Web({ src: '', controller: this.downloadController })
+           .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(false)
+           .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
+           .javaScriptOnDocumentStart(this.downloadScripts())
+           .enableWebAVSession(false)
           .onControllerAttached(() => {
             this.downloadController.setAudioMuted(true);
             this.collectDownload();

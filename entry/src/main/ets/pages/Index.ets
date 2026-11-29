@@ -1,9 +1,12 @@
 import { qtubeVideoCard } from '../components/VideoCard';
 import { webview } from '@kit.ArkWeb';
 import { SymbolGlyphModifier, uiMaterial, window } from '@kit.ArkUI';
-import { bundleManager, common, ConfigurationConstant } from '@kit.AbilityKit';
+import { bundleManager, common, ConfigurationConstant, Want } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { http } from '@kit.NetworkKit';
+import { pasteboard } from '@kit.BasicServicesKit';
+import { picker, fileIo as fs } from '@kit.CoreFileKit';
 import { HomeCache } from '../feed/HomeCache';
 import { ADVANCE_HOME_FEED, decodeHomeCards, HOME_DEFAULT, HomeCard, HomeSnapshot, READ_HOME_CARDS } from '../feed/HomeSnapshot';
 import { HomeThumbnails } from '../feed/HomeThumbnails';
@@ -16,10 +19,13 @@ import { ADVANCE_SHORTS_FEED, decodeShortsCounts, decodeShortsFeed, READ_SHORTS_
   ShortsCounts } from '../feed/ShortsFeed';
 import { WatchPage, WatchNavigation } from './Watch';
 import { DownloadedVideo, DownloadLibrary } from '../player/DownloadLibrary';
+import { WatchedVideo, WatchHistory } from '../player/WatchHistory';
 import { SettingChoice, CONTENT_LANGUAGES, CONTENT_REGIONS, DEFAULT_QUALITY, QUALITY_CHOICES,
   youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { decodeChips, FeedChip, HOME_BRAND, NO_HOME_RECOMMENDATIONS, PUBLIC_HOME, READ_CHIPS, selectChipScript,
   YOUTUBE_HOME } from '../feed/YouTubeFeed';
+import { NetworkProxyConfig, NetworkProxyStatus } from '../network/NetworkProxyConfig';
+import { ProxyHttp } from '../network/ProxyHttp';
 
 const INK = $r('app.color.page_text');
 const MUTED = $r('app.color.page_secondary');
@@ -30,6 +36,9 @@ const TAB_BOTTOM_MARGIN = 4;
 const HOME_DOUBLE_TAP_MS = 380;
 const MINI_PLAYER_WIDTH = 202;
 const LIGHT = $r('app.color.page_raised');
+
+type TabParticleOptions = ParticleOptions<ParticleType.POINT, ParticleUpdater.CURVE, ParticleUpdater.CURVE,
+  ParticleUpdater.NONE, ParticleUpdater.NONE, ParticleUpdater.NONE, ParticleUpdater.NONE>;
 
 interface Accent {
   label: string;
@@ -64,9 +73,18 @@ const PROFILE_ROUTE = 'profile';
 const APPEARANCE_ROUTE = 'appearance';
 const LOCALE_ROUTE = 'locale';
 const PLAYBACK_ROUTE = 'playback';
+const NETWORK_ROUTE = 'network';
+const ABOUT_ROUTE = 'about';
 const BROWSE_PREFIX = 'browse:';
 const LOGIN_ROUTE = 'youtube-login';
+// YouTube's /signin endpoint now answers a bare GET (no Google session) with 303 -> /oops.
+// Start the sign-in from the accounts.google.com ServiceLogin flow instead; its continue URL
+// returns to /signin once authenticated, which then redirects to next=/feed/library.
+const LOGIN_CONTINUE_URL = 'https://www.youtube.com/signin?action_handle_signin=true&app=desktop&next=%2Ffeed%2Flibrary';
+const LOGIN_URL = 'https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=' +
+  encodeURIComponent(LOGIN_CONTINUE_URL);
 const DOWNLOADS_ROUTE = 'downloads';
+const HISTORY_ROUTE = 'history';
 const SEARCH_ROUTE = 'search';
 const COLOR_MODES: SettingChoice[] = [
   { label: '跟随系统', value: 'system' }, { label: '浅色', value: 'light' }, { label: '深色', value: 'dark' }
@@ -104,6 +122,7 @@ struct Index {
   @State selectedChip: string = '';
   @StorageLink('videoLinkAccent') accent: string = ACCENTS[0].value;
   @State tabHeight: number = DEFAULT_TAB_HEIGHT;
+  @State tabBarHidden: boolean = false;
   @State premiumBrand: boolean = false;
   @State appearanceMessage: string = '';
   @State colorMode: string = 'system';
@@ -142,8 +161,22 @@ struct Index {
   @State downloads: DownloadedVideo[] = [];
   @State downloadsLoading: boolean = false;
   @State downloadsError: boolean = false;
+  private downloadScroller: ListScroller = new ListScroller();
+  @State watchHistory: WatchedVideo[] = [];
+  @State historyLoading: boolean = false;
+  @State historyError: boolean = false;
   @State profileDetails: BrowseSnapshot | undefined = undefined;
   @State appVersion: string = '';
+  @State proxyEnabled: boolean = false;
+  @State proxyKind: string = 'http';
+  @State proxyHost: string = '';
+  @State proxyPort: string = '7890';
+  @State proxyUser: string = '';
+  @State proxyPass: string = '';
+  @State proxyTesting: boolean = false;
+  @State proxyMessage: string = '';
+  @StorageLink('networkProxyStatus') proxyStatus: NetworkProxyStatus = new NetworkProxyStatus();
+  private proxyTestGeneration: number = 0;
   private browseTitles: Map<string, string> = new Map();
   private loginWeb: webview.WebviewController = new webview.WebviewController();
 
@@ -210,9 +243,13 @@ struct Index {
     maskHeight: 0,
     systemMaterial: this.tabMaterial
   };
+  private tabParticleKey: string = '';
+  private tabParticleCache: TabParticleOptions[] = [];
 
   aboutToAppear(): void {
     this.loadAppearance().then(() => this.loadCachedHome());
+    this.loadProxyConfig();
+    AppStorage.setOrCreate('uiContext', this.getUIContext());
     bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).then(info => {
       this.appVersion = info.versionName;
     }).catch(() => {});
@@ -403,11 +440,143 @@ struct Index {
     }
   }
 
+  private loadProxyConfig(): void {
+    const cfg = NetworkProxyConfig.load();
+    this.proxyEnabled = cfg.enabled;
+    this.proxyKind = cfg.kind === 'socks5' ? 'socks5' : 'http';
+    this.proxyHost = cfg.host;
+    this.proxyPort = `${cfg.port}`;
+    this.proxyUser = cfg.username;
+    this.proxyPass = cfg.password;
+    NetworkProxyConfig.ensureStatusMirror();
+  }
+
+  private buildProxyConfig(): NetworkProxyConfig {
+    const cfg = new NetworkProxyConfig();
+    cfg.enabled = this.proxyEnabled;
+    cfg.kind = this.proxyKind === 'socks5' ? 'socks5' : 'http';
+    cfg.host = this.proxyHost.trim();
+    const port = parseInt(this.proxyPort, 10);
+    cfg.port = Number.isFinite(port) && port > 0 && port <= 65535 ? port : 7890;
+    cfg.username = this.proxyUser;
+    cfg.password = this.proxyPass;
+    return cfg;
+  }
+
+  private persistProxy(): void {
+    this.proxyTestGeneration++;
+    this.proxyTesting = false;
+    this.proxyMessage = '';
+    const cfg = this.buildProxyConfig();
+    NetworkProxyConfig.save(cfg);
+    NetworkProxyConfig.applySystemAndProviders(cfg)
+      .catch((e: Error) => hilog.warn(0, 'QtubeProxy', 'apply proxy failed: %{public}s', e.message));
+  }
+
+  private proxySubtitle(): string {
+    if (!this.proxyEnabled) {
+      return tr('关闭', this.uiLocale);
+    }
+    const host = this.proxyHost.trim();
+    if (!host || !this.proxyPort) {
+      return tr('未配置', this.uiLocale);
+    }
+    return `${host}:${this.proxyPort}`;
+  }
+
+  private proxyStatusText(): string {
+    const status = this.proxyStatus;
+    if (!this.proxyEnabled) {
+      return tr('代理已关闭', this.uiLocale);
+    }
+    if (status.state === 'applying') {
+      return tr('正在应用…', this.uiLocale);
+    }
+    if (status.bridgeFuseBlown) {
+      return tr('代理通道已熔断，请重新应用配置', this.uiLocale);
+    }
+    if (!status.lastApplyOk) {
+      return tr('代理配置应用失败，请检查后重试', this.uiLocale);
+    }
+    if (status.bridgeRunning && status.bridgePort > 0) {
+      return tr('已连接，本地端口 ', this.uiLocale) + status.bridgePort;
+    }
+    return tr('已连接', this.uiLocale);
+  }
+
+  private async runProxyTest(): Promise<void> {
+    if (this.proxyTesting) {
+      return;
+    }
+    if (!this.proxyEnabled) {
+      this.proxyMessage = tr('请先开启代理', this.uiLocale);
+      return;
+    }
+    const cfg = this.buildProxyConfig();
+    if (!cfg.isReady()) {
+      this.proxyMessage = tr('请先填写代理服务器地址和端口', this.uiLocale);
+      return;
+    }
+    this.persistProxy();
+    this.proxyTesting = true;
+    this.proxyMessage = tr('正在测试…', this.uiLocale);
+    const generation = ++this.proxyTestGeneration;
+    const revision = NetworkProxyConfig.getRevision();
+    try {
+      await NetworkProxyConfig.awaitReady();
+      if (generation !== this.proxyTestGeneration || revision !== NetworkProxyConfig.getRevision()) {
+        return;
+      }
+      const response = await this.proxyProbe('https://www.youtube.com/generate_204');
+      if (generation !== this.proxyTestGeneration || revision !== NetworkProxyConfig.getRevision()) {
+        return;
+      }
+      if (response >= 200 && response < 400) {
+        this.proxyMessage = tr('连接成功', this.uiLocale);
+        NetworkProxyConfig.recordTestResult(true, revision);
+      } else if (response === 407) {
+        this.proxyMessage = tr('代理认证失败，请检查用户名和密码', this.uiLocale);
+        NetworkProxyConfig.recordTestResult(false, revision);
+      } else {
+        this.proxyMessage = tr('代理返回异常（', this.uiLocale) + response + '）';
+        NetworkProxyConfig.recordTestResult(false, revision);
+      }
+    } catch (_) {
+      if (generation !== this.proxyTestGeneration || revision !== NetworkProxyConfig.getRevision()) {
+        return;
+      }
+      this.proxyMessage = tr('连接失败，请检查代理设置与网络', this.uiLocale);
+      NetworkProxyConfig.recordTestResult(false, revision);
+    } finally {
+      if (generation === this.proxyTestGeneration) {
+        this.proxyTesting = false;
+      }
+    }
+  }
+
+  private async proxyProbe(url: string): Promise<number> {
+    const client = http.createHttp();
+    try {
+      const options: http.HttpRequestOptions = {
+        method: http.RequestMethod.GET,
+        connectTimeout: 10000,
+        readTimeout: 10000,
+        usingCache: false
+      };
+      ProxyHttp.applyProxyToOptions(options, url);
+      const response = await client.request(url, options);
+      return response.responseCode;
+    } finally {
+      client.destroy();
+    }
+  }
+
   private switchTab(index: number): void {
     if (index === this.activeTab) {
       return;
     }
     this.activeTab = index;
+    this.setTabBarHidden(false);
     if (index === 1) {
       this.loadShortsCache();
       if (this.shortsAttached && !this.shortsGeneration) {
@@ -432,8 +601,90 @@ struct Index {
 
   private scrollHomeToTop(): void {
     if (this.activeTab === 0 && this.homeCards.length > 0) {
+      this.setTabBarHidden(false);
       this.homeScroller.scrollTo({ xOffset: 0, yOffset: 0, animation: false });
     }
+  }
+
+  private tabBarSpace(): number {
+    return this.tabBarHidden ? 0 : this.tabHeight;
+  }
+
+  private setTabBarHidden(hidden: boolean): void {
+    if (this.tabBarHidden === hidden) {
+      return;
+    }
+    this.getUIContext().animateTo({ duration: 240, curve: Curve.EaseOut }, () => {
+      this.tabBarHidden = hidden;
+    });
+  }
+
+  private onFeedScroll(offset: number, state: ScrollState): void {
+    if (state === ScrollState.Idle || (this.watchParams && !this.watchMinimized)) {
+      return;
+    }
+    if (offset > 1) {
+      this.setTabBarHidden(true);
+    } else if (offset < -1) {
+      this.setTabBarHidden(false);
+    }
+  }
+
+  private tabParticleOption(radius: number, speedFrom: number, speedTo: number,
+    fromColor: ResourceColor, toColor: ResourceColor): TabParticleOptions {
+    return {
+      emitter: {
+        particle: {
+          type: ParticleType.POINT,
+          config: { radius: radius },
+          count: -1,
+          lifetime: 2600,
+          lifetimeRange: 1000
+        },
+        emitRate: 4,
+        shape: ParticleEmitterShape.RECTANGLE,
+        position: [0, this.tabHeight - 6],
+        size: ['100%', 16]
+      },
+      color: {
+        range: [fromColor, fromColor],
+        updater: {
+          type: ParticleUpdater.CURVE,
+          config: [
+            { from: fromColor, to: toColor, startMillis: 0, endMillis: 2600, curve: Curve.EaseOut }
+          ]
+        }
+      },
+      opacity: {
+        range: [0, 0],
+        updater: {
+          type: ParticleUpdater.CURVE,
+          config: [
+            { from: 0, to: 0.9, startMillis: 0, endMillis: 800, curve: Curve.EaseOut },
+            { from: 0.9, to: 0, startMillis: 800, endMillis: 2600, curve: Curve.EaseIn }
+          ]
+        }
+      },
+      scale: {
+        range: [0.6, 1.3]
+      },
+      velocity: {
+        speed: [speedFrom, speedTo],
+        angle: [252, 288]
+      }
+    };
+  }
+
+  private tabParticles(): TabParticleOptions[] {
+    const key = this.accent + '|' + this.tabHeight.toString();
+    if (this.tabParticleKey !== key) {
+      this.tabParticleKey = key;
+      this.tabParticleCache = [
+        this.tabParticleOption(1.6, 4, 11, this.accent, '#FFFFFF'),
+        this.tabParticleOption(1.0, 7, 18, '#FFFFFF', this.accent)
+      ];
+    }
+    return this.tabParticleCache;
   }
 
   private loadShorts(): void {
@@ -715,13 +966,15 @@ struct Index {
               }
             }.width('100%').alignItems(VerticalAlign.Top)
           }, (cards: HomeCard[]) => cards.map(card => card.id).join('|'))
-        }.width('100%').padding({ left: 14, right: 14, top: 5, bottom: this.tabHeight + 20 + this.feedTabInset() })
+        }.width('100%').padding({ left: 14, right: 14, top: 5, bottom: this.tabBarSpace() + 20 + this.feedTabInset() })
       }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off).onReachEnd(() => {
         if (!this.shortsRefreshRunning && !this.watchParams?.shorts &&
           this.shortsHistory.length >= this.shortsListGoal) {
           this.shortsListGoal += 9;
           this.prefetchShorts(this.shortsGeneration);
         }
+      }).onDidScroll((_xOffset: number, yOffset: number, scrollState: ScrollState) => {
+        this.onFeedScroll(yOffset, scrollState);
       })
     }.width('100%').height('100%').onRefreshing(() => this.refreshShorts())
   }
@@ -1279,36 +1532,195 @@ struct Index {
     }
   }
 
+  private async removeDownload(id: string): Promise<void> {
+    this.downloads = this.downloads.filter(video => video.id !== id);
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (context) {
+      await new DownloadLibrary(context).remove(id).catch(() => {});
+    }
+  }
+
+  private downloadFileName(video: DownloadedVideo): string {
+    const clean = video.title.replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+    return (clean || video.id) + '.mp4';
+  }
+
+  private async exportDownload(video: DownloadedVideo): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!context) {
+      return;
+    }
+    const options = new picker.DocumentSaveOptions();
+    options.newFileNames = [this.downloadFileName(video)];
+    const uris = await new picker.DocumentViewPicker().save(options).catch(() => [] as string[]);
+    if (!uris.length) {
+      return;
+    }
+    let src: fs.File | undefined;
+    try {
+      src = fs.openSync(video.path, fs.OpenMode.READ_ONLY);
+      const dst = fs.openSync(uris[0], fs.OpenMode.READ_WRITE);
+      try {
+        fs.copyFileSync(src.fd, dst.fd);
+      } finally {
+        fs.closeSync(dst);
+      }
+      this.getUIContext().getPromptAction().showToast({ message: tr('已保存到下载文件夹', this.uiLocale) });
+    } catch (_) {
+      this.getUIContext().getPromptAction().showToast({ message: tr('保存失败', this.uiLocale) });
+    } finally {
+      if (src) {
+        fs.closeSync(src);
+      }
+    }
+  }
+
+  private async readHistory(): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!context || this.historyLoading) {
+      return;
+    }
+    this.historyLoading = true;
+    this.historyError = false;
+    try {
+      this.watchHistory = await new WatchHistory(context).list();
+    } catch (_) {
+      this.historyError = true;
+    } finally {
+      this.historyLoading = false;
+    }
+  }
+
+  private async removeHistory(id: string): Promise<void> {
+    this.watchHistory = this.watchHistory.filter(video => video.id !== id);
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (context) {
+      await new WatchHistory(context).remove(id).catch(() => {});
+    }
+  }
+
+  private historyClock(seconds: number): string {
+    const whole = Math.max(0, Math.floor(seconds));
+    const minutes = Math.floor(whole / 60);
+    const remainder = (whole % 60).toString().padStart(2, '0');
+    return minutes < 60 ? minutes.toString() + ':' + remainder :
+      Math.floor(minutes / 60).toString() + ':' + (minutes % 60).toString().padStart(2, '0') + ':' + remainder;
+  }
+
   @Builder
-  downloadList() {
+  historyList() {
     Scroll() {
       Column({ space: 10 }) {
-        if (this.downloadsLoading) {
+        if (this.historyLoading) {
           LoadingProgress().width(28).height(28).color(this.accent)
-        } else if (this.downloadsError) {
-          Button(tr('下载列表加载失败，重试', this.uiLocale)).onClick(() => this.readDownloads())
-        } else if (!this.downloads.length) {
-          Text(tr('暂无下载', this.uiLocale)).fontSize(15).fontColor(MUTED)
+        } else if (this.historyError) {
+          Button(tr('历史记录加载失败，重试', this.uiLocale)).onClick(() => this.readHistory())
+        } else if (!this.watchHistory.length) {
+          Text(tr('暂无观看记录', this.uiLocale)).fontSize(15).fontColor(MUTED)
         }
-        ForEach(this.downloads, (video: DownloadedVideo) => {
-          Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-            Row({ space: 12 }) {
-              SymbolGlyph($r('sys.symbol.play_round_triangle')).fontSize(25).fontColor([this.accent])
-              Column({ space: 4 }) {
-                Text(video.title).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                  .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-                if (video.channel) {
-                  Text(video.channel).fontSize(12).fontColor(MUTED).maxLines(1)
-                }
-              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-              SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor([MUTED])
-            }.width('100%').padding(14)
-          }.width('100%').borderRadius(14).backgroundColor(LIGHT)
-            .onClick(() => this.presentWatch({ id: video.id, title: video.title, kids: false,
-              localPath: video.path, localDuration: video.duration, localChannel: video.channel }))
-        }, (video: DownloadedVideo) => video.id)
+        ForEach(this.watchHistory, (video: WatchedVideo) => {
+          Row({ space: 12 }) {
+            Stack() {
+              Image('https://i.ytimg.com/vi/' + video.id + '/mqdefault.jpg')
+                .width(118).height(66).borderRadius(11).objectFit(ImageFit.Cover)
+              if (video.duration > 0) {
+                Text(this.historyClock(video.duration)).fontSize(10).fontColor(SURFACE)
+                  .padding({ left: 4, right: 4, top: 1, bottom: 1 })
+                  .backgroundColor('#CC000000').borderRadius(4)
+                  .position({ x: '62%', y: '68%' })
+              }
+            }.alignContent(Alignment.Start)
+            Column({ space: 4 }) {
+              Text(video.title).fontSize(14).fontWeight(FontWeight.Medium).fontColor(INK)
+                .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (video.channel) {
+                Text(video.channel).fontSize(12).fontColor(MUTED).maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              if (video.duration > 0 && video.position > 0 && video.position < video.duration) {
+                Progress({ value: video.position, total: video.duration })
+                  .width('100%').height(3).color(this.accent)
+                  .backgroundColor($r('app.color.page_rule'))
+                Text(tr('看到 ', this.uiLocale) + this.historyClock(video.position))
+                  .fontSize(11).fontColor(MUTED)
+              }
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+            Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+              SymbolGlyph($r('sys.symbol.trash')).fontSize(17).fontColor([MUTED])
+            }.width(34).height(34).backgroundColor(Color.Transparent)
+              .accessibilityText(tr('删除这条记录', this.uiLocale))
+              .onClick(() => this.removeHistory(video.id))
+          }.width('100%').padding(12).borderRadius(14).backgroundColor(LIGHT)
+            .alignItems(VerticalAlign.Center)
+            .onClick(() => this.presentWatch({ id: video.id, title: video.title, kids: false }))
+        }, (video: WatchedVideo) => video.id + video.position.toString() + video.watchedAt.toString())
       }.width('100%').padding(16).alignItems(HorizontalAlign.Start)
     }.width('100%').height('100%').align(Alignment.Top)
+  }
+
+  @Builder
+  downloadSwipeAction(label: string, bg: ResourceColor, run: () => void) {
+    Button({ type: ButtonType.Normal }) {
+      Text(label).fontSize(13).fontColor(Color.White).maxLines(2).textAlign(TextAlign.Center)
+    }
+    .width(88)
+    .height('100%')
+    .borderRadius(14)
+    .backgroundColor(bg)
+    .onClick(() => {
+      this.downloadScroller.closeAllSwipeActions();
+      run();
+    })
+  }
+
+  @Builder
+  downloadSwipeActions(video: DownloadedVideo) {
+    Row({ space: 8 }) {
+      this.downloadSwipeAction(tr('保存到下载文件夹', this.uiLocale), this.accent,
+        (): void => { this.exportDownload(video) })
+      this.downloadSwipeAction(tr('删除', this.uiLocale), '#E5484D',
+        (): void => { this.removeDownload(video.id) })
+    }.height('100%')
+  }
+
+  @Builder
+  downloadList() {
+    List({ space: 10, scroller: this.downloadScroller }) {
+      if (this.downloadsLoading) {
+        ListItem() {
+          LoadingProgress().width(28).height(28).color(this.accent)
+        }
+      } else if (this.downloadsError) {
+        ListItem() {
+          Button(tr('下载列表加载失败，重试', this.uiLocale)).onClick(() => this.readDownloads())
+        }
+      } else if (!this.downloads.length) {
+        ListItem() {
+          Text(tr('暂无下载', this.uiLocale)).fontSize(15).fontColor(MUTED)
+        }
+      }
+      ForEach(this.downloads, (video: DownloadedVideo) => {
+        ListItem() {
+          Row({ space: 12 }) {
+            SymbolGlyph($r('sys.symbol.play_round_triangle')).fontSize(25).fontColor([this.accent])
+            Column({ space: 4 }) {
+              Text(video.title).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (video.channel) {
+                Text(video.channel).fontSize(12).fontColor(MUTED).maxLines(1)
+              }
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor([MUTED])
+          }.width('100%').padding(14).borderRadius(14).backgroundColor(LIGHT)
+            .alignItems(VerticalAlign.Center)
+            .onClick(() => this.presentWatch({ id: video.id, title: video.title, kids: false,
+              localPath: video.path, localDuration: video.duration, localChannel: video.channel }))
+        }.swipeAction({
+          end: (): void => { this.downloadSwipeActions(video) },
+          edgeEffect: SwipeEdgeEffect.None
+        })
+      }, (video: DownloadedVideo) => video.id)
+    }.width('100%').height('100%').padding(16).edgeEffect(EdgeEffect.None)
   }
 
   private async checkNativeSignIn(): Promise<void> {
@@ -1325,6 +1737,36 @@ struct Index {
     }
   }
 
+  private copyAboutText(text: string): void {
+    const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+    pasteboard.getSystemPasteboard().setData(data).then(() => {
+      this.getUIContext().getPromptAction().showToast({ message: tr('已复制', this.uiLocale) });
+    }).catch(() => {
+      this.getUIContext().getPromptAction().showToast({ message: tr('复制失败', this.uiLocale) });
+    });
+  }
+
+  private openAboutLink(url: string): void {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const want: Want = { action: 'ohos.want.action.viewData', uri: url };
+    context.startAbility(want).catch(() => {
+      this.getUIContext().getPromptAction().showToast({ message: tr('无法打开链接。', this.uiLocale) });
+    });
+  }
+
+  @Builder
+  aboutInfoRow(label: string, detail: string, onTap: () => void) {
+    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+      Row() {
+        Text(tr(label, this.uiLocale)).fontSize(15).fontColor(INK).layoutWeight(1).maxLines(1)
+        Text(detail).fontSize(13).fontColor(MUTED).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '55%' })
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(12).fontColor([$r('app.color.settings_chevron')])
+      }.width('100%').padding({ left: 16, right: 14 })
+    }.width('100%').height(48).padding(0).backgroundColor(Color.Transparent)
+      .accessibilityText(tr(label, this.uiLocale)).onClick(() => onTap())
+  }
+
   @Builder
   appearanceDestination(name: string) {
     if (name === SEARCH_ROUTE) {
@@ -1335,6 +1777,10 @@ struct Index {
       NavDestination() {
         this.downloadList()
       }.title(tr('下载', this.uiLocale)).backgroundColor($r('app.color.page_surface')).onShown(() => this.readDownloads())
+    } else if (name === HISTORY_ROUTE) {
+      NavDestination() {
+        this.historyList()
+      }.title(tr('历史记录', this.uiLocale)).backgroundColor($r('app.color.page_surface')).onShown(() => this.readHistory())
     } else if (name.startsWith(BROWSE_PREFIX)) {
       NavDestination() {
         NativeBrowsePage({
@@ -1347,9 +1793,18 @@ struct Index {
       }.title(this.browseTitles.get(name) ?? tr('频道', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
     } else if (name === LOGIN_ROUTE) {
       NavDestination() {
-        Web({ src: 'https://m.youtube.com/signin?action_handle_signin=true&next=%2Ffeed%2Flibrary',
+        Web({ src: LOGIN_URL,
           controller: this.loginWeb })
           .javaScriptAccess(true).domStorageAccess(true).fileAccess(false)
+          .onConsole((event: OnConsoleEvent): boolean => {
+            hilog.info(0x0, 'QtubeLogin', '%{public}s',
+              `[${event.message.getMessageLevel()}] ${event.message.getMessage()} @ ${event.message.getSourceId()}:${event.message.getLineNumber()}`);
+            return false;
+          })
+          .onErrorReceive((event: OnErrorReceiveEvent) => {
+            hilog.error(0x0, 'QtubeLogin', '%{public}s',
+              `load ${event.request.getRequestUrl()} failed: ${event.error.getErrorCode()} ${event.error.getErrorInfo()}`);
+          })
           .onPageEnd(() => this.checkNativeSignIn())
           .width('100%').height('100%')
       }.title(tr('登录 YouTube', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
@@ -1431,6 +1886,100 @@ struct Index {
           }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start).padding(18)
         }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
       }.title(tr('播放设置', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+    } else if (name === NETWORK_ROUTE) {
+      NavDestination() {
+        Scroll() {
+          Column({ space: 10 }) {
+            Row({ space: 10 }) {
+              Column({ space: 4 }) {
+                Text(tr('使用代理', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                Text(tr('应用流量将通过指定的代理服务器转发。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.proxyEnabled }).selectedColor(this.accent)
+                .accessibilityText(tr('使用代理', this.uiLocale)).onChange((enabled: boolean) => {
+                  this.proxyEnabled = enabled;
+                  this.persistProxy();
+                })
+            }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15)
+            Row() {
+              Text(tr('代理状态', this.uiLocale)).fontSize(14).fontColor(INK).layoutWeight(1)
+              Text(this.proxyStatusText()).fontSize(13).fontColor(MUTED).maxLines(2)
+                .textAlign(TextAlign.End)
+            }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15)
+            Text(tr('代理类型', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 8 })
+            Row({ space: 9 }) {
+              ForEach(['http', 'socks5'], (kind: string) => {
+                Button(kind === 'http' ? 'HTTP' : 'SOCKS5', { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                  .height(44).layoutWeight(1).fontSize(14)
+                  .fontWeight(this.proxyKind === kind ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(this.proxyKind === kind ? SURFACE : INK)
+                  .backgroundColor(this.proxyKind === kind ? this.accent : LIGHT)
+                  .accessibilityText((kind === 'http' ? 'HTTP' : 'SOCKS5') +
+                    (this.proxyKind === kind ? tr('，已选中', this.uiLocale) : ''))
+                  .onClick(() => {
+                    if (this.proxyKind !== kind) {
+                      this.proxyKind = kind;
+                      this.persistProxy();
+                    }
+                  })
+              }, (kind: string) => kind + this.proxyKind)
+            }.width('100%')
+            Text(tr('代理服务器', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 8 })
+            TextInput({ text: this.proxyHost, placeholder: '127.0.0.1' })
+              .height(46).fontSize(15).fontColor(INK).backgroundColor(LIGHT).borderRadius(15)
+              .padding({ left: 14, right: 14 })
+              .onChange((value: string) => {
+                this.proxyHost = value.trim();
+                this.proxyMessage = '';
+              })
+              .onSubmit(() => this.persistProxy())
+            TextInput({ text: this.proxyPort, placeholder: '7890' })
+              .height(46).fontSize(15).fontColor(INK).backgroundColor(LIGHT).borderRadius(15)
+              .padding({ left: 14, right: 14 }).type(InputType.Number)
+              .onChange((value: string) => {
+                const port = parseInt(value, 10);
+                this.proxyPort = Number.isFinite(port) && port > 0
+                  ? `${Math.min(65535, port)}` : value.replace(/[^0-9]/g, '');
+                this.proxyMessage = '';
+              })
+              .onSubmit(() => this.persistProxy())
+            Text(tr('示例：HTTP 或 SOCKS5 代理的地址与端口，如 127.0.0.1:7890。', this.uiLocale))
+              .fontSize(12).fontColor(MUTED)
+            Text(tr('用户名（可选）', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 8 })
+            TextInput({ text: this.proxyUser, placeholder: tr('用户名', this.uiLocale) })
+              .height(46).fontSize(15).fontColor(INK).backgroundColor(LIGHT).borderRadius(15)
+              .padding({ left: 14, right: 14 })
+              .onChange((value: string) => {
+                this.proxyUser = value;
+                this.proxyMessage = '';
+              })
+              .onSubmit(() => this.persistProxy())
+            Text(tr('密码（可选）', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 8 })
+            TextInput({ text: this.proxyPass, placeholder: tr('密码', this.uiLocale) })
+              .height(46).fontSize(15).fontColor(INK).backgroundColor(LIGHT).borderRadius(15)
+              .padding({ left: 14, right: 14 }).type(InputType.Password)
+              .onChange((value: string) => {
+                this.proxyPass = value;
+                this.proxyMessage = '';
+              })
+              .onSubmit(() => this.persistProxy())
+            Button(this.proxyTesting ? tr('正在测试…', this.uiLocale) : tr('测试连接', this.uiLocale),
+              { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+              .width('100%').height(46).fontSize(15).backgroundColor(this.accent).fontColor(SURFACE)
+              .enabled(!this.proxyTesting)
+              .onClick(() => this.runProxyTest())
+              .margin({ top: 10 })
+            if (this.proxyMessage) {
+              Text(this.proxyMessage).fontSize(13).fontColor(MUTED).width('100%')
+            }
+            if (this.settingsMessage) {
+              Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
+            }
+          }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start)
+            .padding({ left: 18, right: 18, top: 14, bottom: 28 })
+        }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
+      }.title(tr('网络', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        .onShown(() => NetworkProxyConfig.publishStatus())
     } else if (name === APPEARANCE_ROUTE) {
       NavDestination() {
         Scroll() {
@@ -1469,13 +2018,46 @@ struct Index {
             .padding({ left: 18, right: 18, top: 14, bottom: 28 })
         }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
       }.title(tr('外观', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+    } else if (name === ABOUT_ROUTE) {
+      NavDestination() {
+        Scroll() {
+          Column() {
+            Column({ space: 12 }) {
+              Image($r('app.media.tudoupi_icon')).width(76).height(76).borderRadius(18)
+                .objectFit(ImageFit.Cover).shadow({ radius: 12, color: '#22000000', offsetY: 4 })
+              Column({ space: 4 }) {
+                Text(tr('土豆皮', this.uiLocale)).fontSize(23).fontWeight(FontWeight.Bold).fontColor(INK)
+                Text('Tudoupi v' + this.appVersion).fontSize(13).fontColor(MUTED)
+              }
+              Text(tr('为 HarmonyOS 打造的开源第三方 YouTube 客户端。', this.uiLocale))
+                .fontSize(13).fontColor(MUTED).textAlign(TextAlign.Center).lineHeight(20)
+            }.width('100%').alignItems(HorizontalAlign.Center).padding({ top: 20, bottom: 18 })
+
+            Column() {
+              this.aboutInfoRow('包名', 'com.cex.tudoupi', () => this.copyAboutText('com.cex.tudoupi'))
+              Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 14 })
+              this.aboutInfoRow('开源项目', 'github.com/llnode/Qtube',
+                () => this.openAboutLink('https://github.com/llnode/Qtube'))
+              Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 14 })
+              this.aboutInfoRow('播放器来源', 'github.com/Ember5843/YourPipe',
+                () => this.openAboutLink('https://github.com/Ember5843/YourPipe'))
+            }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
+              .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+
+            Column({ space: 3 }) {
+              Text('Tudoupi v' + this.appVersion).fontSize(11).fontColor(MUTED)
+              Text('© 2026 Tudoupi').fontSize(11).fontColor(MUTED)
+            }.width('100%').padding({ top: 18, bottom: 30 }).alignItems(HorizontalAlign.Center)
+          }.width('100%').constraintSize({ maxWidth: 560 }).padding({ left: 16, right: 16 })
+        }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
+      }.title(tr('关于', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
     }
   }
 
   @Builder
   settingsBadge(icon: Resource, color: ResourceColor) {
     Stack() {
-      Image(icon).width(18).height(18).objectFit(ImageFit.Contain)
+      Image(icon).width('100%').height('100%').objectFit(ImageFit.Contain)
     }.width(31).height(31).backgroundColor(color).borderRadius(16).accessibilityLevel('no-hide-descendants')
   }
 
@@ -1494,9 +2076,49 @@ struct Index {
   }
 
   @Builder
+  mineLocalRow(title: string, symbol: Resource, destination: string) {
+    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+      Row({ space: 10 }) {
+        Stack() {
+          SymbolGlyph(symbol).fontSize(26).fontColor([Color.White])
+        }.width(31).height(31).backgroundColor(this.accent).borderRadius(16)
+        Text(tr(title, this.uiLocale)).fontSize(15).fontColor(INK).layoutWeight(1).maxLines(1)
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(12).fontColor([$r('app.color.settings_chevron')])
+      }.width('100%').padding({ left: 12, right: 14 })
+    }.width('100%').height(49).padding(0).backgroundColor(Color.Transparent)
+      .accessibilityText(tr(title, this.uiLocale)).onClick(() => this.appearanceRoutes.pushPathByName(destination, undefined))
+  }
+
+  @Builder
+  mineBrowseRow(title: string, symbol: Resource, path: string) {
+    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+      Row({ space: 10 }) {
+        Stack() {
+          SymbolGlyph(symbol).fontSize(26).fontColor([Color.White])
+        }.width(31).height(31).backgroundColor(this.accent).borderRadius(16)
+        Text(tr(title, this.uiLocale)).fontSize(15).fontColor(INK).layoutWeight(1).maxLines(1)
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(12).fontColor([$r('app.color.settings_chevron')])
+      }.width('100%').padding({ left: 12, right: 14 })
+    }.width('100%').height(49).padding(0).backgroundColor(Color.Transparent)
+      .accessibilityText(tr(title, this.uiLocale))
+      .onClick(() => this.openBrowse(path, tr(title, this.uiLocale)))
+  }
+
+  @Builder
   mineSettings() {
     Column({ space: 8 }) {
-      Text(tr('个性化', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12 })
+      Text(tr('本地', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12 })
+      Column() {
+        this.mineLocalRow('历史记录', $r('sys.symbol.clock'), HISTORY_ROUTE)
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 53, right: 14 })
+        this.mineBrowseRow('播放列表', $r('sys.symbol.rectangle_stack'), '/feed/playlists')
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 53, right: 14 })
+        this.mineBrowseRow('稍后观看', $r('sys.symbol.timer'), '/playlist?list=WL')
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 53, right: 14 })
+        this.mineLocalRow('下载', $r('sys.symbol.arrow_down_to_line'), DOWNLOADS_ROUTE)
+      }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
+        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+      Text(tr('个性化', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12, top: 5 })
       Column() {
         this.mineSettingRow(tr('外观', this.uiLocale), tr(COLOR_MODES.find(choice => choice.value === this.colorMode)?.label ?? '', this.uiLocale),
           $r('app.media.settings_appearance'), $r('app.color.settings_badge_appearance'), APPEARANCE_ROUTE)
@@ -1511,16 +2133,18 @@ struct Index {
           $r('app.media.settings_playback'), $r('app.color.settings_badge_playback'), PLAYBACK_ROUTE)
       }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
         .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-      if (this.appVersion) {
-        Text(tr('应用信息', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12, top: 5 })
-        Row({ space: 10 }) {
-          this.settingsBadge($r('app.media.settings_information'), $r('app.color.settings_badge_information'))
-          Text(tr('应用版本', this.uiLocale)).fontSize(15).fontColor(INK).layoutWeight(1)
-          Text(this.appVersion).fontSize(13).fontColor(MUTED)
-        }.width('100%').height(49).padding({ left: 12, right: 14 })
-          .borderRadius(18).backgroundColor($r('app.color.settings_group_surface'))
-          .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-      }
+      Text(tr('网络', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12, top: 5 })
+      Column() {
+        this.mineSettingRow(tr('网络', this.uiLocale), this.proxySubtitle(),
+          $r('app.media.settings_network'), $r('app.color.settings_badge_network'), NETWORK_ROUTE)
+      }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
+        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+      Text(tr('应用信息', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12, top: 5 })
+      Column() {
+        this.mineSettingRow('关于', this.appVersion, $r('app.media.settings_information'),
+          $r('app.color.settings_badge_information'), ABOUT_ROUTE)
+      }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
+        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
@@ -1621,8 +2245,11 @@ struct Index {
               }, (card: HomeCard) => card.id + card.title + card.author + card.stats + card.image + card.duration)
             }.columnsTemplate('1fr 1fr').columnsGap(10).rowsGap(19)
               .width('100%').height('100%')
-              .padding({ left: 14, right: 14, bottom: this.tabHeight + 16 + this.feedTabInset() })
+              .padding({ left: 14, right: 14, bottom: this.tabBarSpace() + 16 + this.feedTabInset() })
               .scrollBar(BarState.Off).onReachEnd(() => this.moreHome())
+              .onDidScroll((scrollOffset: number, scrollState: ScrollState) => {
+                this.onFeedScroll(scrollOffset, scrollState);
+              })
           }.width('100%').layoutWeight(1).onRefreshing(() => this.refreshNativeHome())
         } else {
           Column({ space: 13 }) {
@@ -1645,7 +2272,7 @@ struct Index {
             Button(tr('继续加载', this.uiLocale)).height(34).fontColor(this.accent).backgroundColor(LIGHT)
               .onClick(() => this.moreHome())
           }
-        }.width('100%').height('100%').padding({ bottom: this.tabHeight + 12 + this.feedTabInset() })
+        }.width('100%').height('100%').padding({ bottom: this.tabBarSpace() + 12 + this.feedTabInset() })
           .hitTestBehavior(HitTestMode.Transparent)
       }
     }.width('100%').height('100%')
@@ -1681,11 +2308,11 @@ struct Index {
               NativeBrowsePage({
                 path: this.activeTab === 2 ? '/feed/subscriptions' : '/feed/you',
                 section: this.activeTab === 2 ? 'subscriptions' : 'mine',
-                bottomPadding: this.tabHeight + 20 + this.feedTabInset(),
+                bottomPadding: this.tabBarSpace() + 20 + this.feedTabInset(),
+                onFeedScroll: (offset: number) => this.onFeedScroll(offset, ScrollState.Scroll),
                 onVideo: card => this.openHomeCard(card),
                 onBrowse: (path, title) => this.openBrowse(path, title),
                 onSignIn: () => this.openNativeSignIn(),
-                onDownloads: () => this.appearanceRoutes.pushPathByName(DOWNLOADS_ROUTE, undefined),
                 onProfile: (profile?: BrowseSnapshot) => {
                   this.profileDetails = profile;
                   this.appearanceRoutes.pushPathByName(PROFILE_ROUTE, undefined);
@@ -1697,20 +2324,26 @@ struct Index {
         if (this.activeTab === 1) {
           this.shortsList()
         }
-        Tabs({ barPosition: BarPosition.End, controller: this.tabs, index: this.activeTab }) {
-          TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.square_grid_2x2'), $r('sys.symbol.square_fill_grid_2x2'),
-            tr('首页', this.uiLocale), this.tabHeight, this.accent))
-          TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.play_round_triangle'), $r('sys.symbol.play_round_triangle_fill'),
-            'Shorts', this.tabHeight, this.accent))
-          TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.rectangle_on_rectangle'), $r('sys.symbol.rectangle_on_rectangle_fill'),
-            tr('订阅', this.uiLocale), this.tabHeight, this.accent))
-          TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.person'), $r('sys.symbol.person_fill'),
-            tr('我的', this.uiLocale), this.tabHeight, this.accent))
-        }.width('100%').height(this.tabHeight + TAB_BOTTOM_MARGIN).barHeight(this.tabHeight)
-          .barOverlap(true).barFloatingStyle(this.floatingTab).scrollable(false)
+        Stack({ alignContent: Alignment.Bottom }) {
+          Tabs({ barPosition: BarPosition.End, controller: this.tabs, index: this.activeTab }) {
+            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.square_grid_2x2'), $r('sys.symbol.square_fill_grid_2x2'),
+              tr('首页', this.uiLocale), this.tabHeight, this.accent))
+            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.play_round_triangle'), $r('sys.symbol.play_round_triangle_fill'),
+              'Shorts', this.tabHeight, this.accent))
+            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.rectangle_on_rectangle'), $r('sys.symbol.rectangle_on_rectangle_fill'),
+              tr('订阅', this.uiLocale), this.tabHeight, this.accent))
+            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.person'), $r('sys.symbol.person_fill'),
+              tr('我的', this.uiLocale), this.tabHeight, this.accent))
+          }.width('100%').height(this.tabHeight + TAB_BOTTOM_MARGIN).barHeight(this.tabHeight)
+            .barOverlap(true).barFloatingStyle(this.floatingTab).scrollable(false)
+            .onTabBarClick(index => this.homeTabTapped(index))
+            .onChange(index => this.switchTab(index))
+          Particle({ particles: this.tabParticles() })
+            .width('100%').height(this.tabHeight + TAB_BOTTOM_MARGIN + 26)
+            .hitTestBehavior(HitTestMode.None).accessibilityLevel('no-hide-descendants')
+        }.width('100%').height(this.tabHeight + TAB_BOTTOM_MARGIN)
           .margin({ bottom: this.feedTabInset() })
-          .onTabBarClick(index => this.homeTabTapped(index))
-          .onChange(index => this.switchTab(index))
+          .translate({ y: this.tabBarHidden ? this.tabHeight + TAB_BOTTOM_MARGIN + this.feedTabInset() : 0 })
       }.width('100%').layoutWeight(1)
     }.width('100%').height('100%').backgroundColor($r('app.color.page_surface'))
       .visibility(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? Visibility.Hidden : Visibility.Visible)
@@ -1749,8 +2382,8 @@ struct Index {
         WatchPage({
           initialVideo: params,
           shortsCounts: this.shortsCounts,
-          minimized: this.$watchMinimized,
-          systemPip: this.$watchSystemPip,
+          minimized: this.watchMinimized,
+          systemPip: this.watchSystemPip,
           standby: params.id !== this.watchParams?.id,
           shortResume: this.shortPositions.get(params.id) ?? 0,
           onShortProgress: (id: string, seconds: number) => { this.shortPositions.set(id, seconds); },
@@ -1771,7 +2404,7 @@ struct Index {
           .zIndex(this.watchSystemPip ? -1 : (params.id === this.watchParams?.id ? 1 : 2))
           .hitTestBehavior(params.id === this.watchParams?.id && !this.shortsSliding ? HitTestMode.Default : HitTestMode.None)
           .accessibilityLevel(this.watchSystemPip || params.id !== this.watchParams?.id ? 'no-hide-descendants' : 'auto')
-          .margin({ bottom: this.watchMinimized ? this.tabHeight + 13 : 0, right: this.watchMinimized ? 10 : 0 })
+          .margin({ bottom: this.watchMinimized ? this.tabBarSpace() + 13 : 0, right: this.watchMinimized ? 10 : 0 })
       }, (params: WatchParams) => params.id + (params.localPath ? ':local' : ''))
     }.width('100%').height(LayoutPolicy.matchParent).clip(true)
       .ignoreLayoutSafeArea(this.extendsFeedBottom() ? [LayoutSafeAreaType.SYSTEM] : [],

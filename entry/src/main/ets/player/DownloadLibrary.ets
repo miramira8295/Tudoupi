@@ -58,4 +58,10 @@ export class DownloadLibrary {
     }
     return available;
   }
+
+  async remove(id: string): Promise<void> {
+    const db = await this.open();
+    await fs.unlink(this.folder + '/' + id + '.mp4').catch(() => {});
+    await db.executeSql('DELETE FROM downloads WHERE video_id = ?', [id]);
+  }
 }

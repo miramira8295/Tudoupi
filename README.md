@@ -1,8 +1,8 @@
-# Qtube
+# 土豆皮（Tudoupi）
 
-<img src="AppScope/resources/base/media/qtube_icon.png" alt="Qtube 图标" width="96">
+<img src="AppScope/resources/base/media/tudoupi_icon.png" alt="土豆皮图标" width="96">
 
-Qtube 是为 HarmonyOS 打造的开源第三方 YouTube 客户端。用 ArkUI 浏览推荐、订阅、频道和分层评论，观看支持手势切换的 Shorts，或在鸿蒙画中画中继续播放。视频可从上次的位置继续，已下载的内容可在「我的」中找到。Qtube 支持浅色、深色和跟随系统外观，并提供 14 种界面语言。
+土豆皮（Tudoupi）是为 HarmonyOS 打造的开源第三方 YouTube 客户端。用 ArkUI 浏览推荐、订阅、频道和分层评论，观看支持手势切换的 Shorts，或在鸿蒙画中画中继续播放。视频可从上次的位置继续，已下载的内容可在「我的」中找到。土豆皮支持浅色、深色和跟随系统外观，并提供 14 种界面语言。
 
 ## 实现
 
@@ -24,8 +24,8 @@ hvigorw --mode module -p product=default -p module=entry@default assembleHap --n
 
 `fetch-mpv.sh` 从固定的 YourPipe 版本获取 libmpv 并校验 SHA-256。构建产物是 `entry/build/default/outputs/default/entry-default-unsigned.hap`。真机安装前，在 DevEco Studio 中配置自己的调试签名。
 
-在 macOS 上可用 `swift tools/render-icon.swift AppScope/resources/base/media/qtube_icon.png` 重新生成启动图标。
+在 macOS 上可用 `swift tools/render-icon.swift AppScope/resources/base/media/tudoupi_icon.png` 重新生成启动图标。
 
 ## 许可证与鸣谢
 
-Qtube 源代码采用 [GNU GPL v3.0](LICENSE)。播放器依赖和图标的来源见 [第三方声明](THIRD_PARTY_NOTICES.md)。Qtube 是独立项目。YouTube 及 YouTube Premium 的商标归各自权利人所有。
+土豆皮源代码采用 [GNU GPL v3.0](LICENSE)。播放器依赖和图标的来源见 [第三方声明](THIRD_PARTY_NOTICES.md)。土豆皮是独立项目。YouTube 及 YouTube Premium 的商标归各自权利人所有。

@@ -122,7 +122,7 @@ export class BackgroundPlayback {
     if (!this.session) {
       return;
     }
-    const metadata: avSession.AVMetadata = { assetId: this.assetId, title: this.title || 'Qtube' };
+    const metadata: avSession.AVMetadata = { assetId: this.assetId, title: this.title || 'Tudoupi' };
     if (this.artist) {
       metadata.artist = this.artist;
     }
@@ -167,7 +167,7 @@ export class BackgroundPlayback {
       return;
     }
     if (!this.session) {
-      const session = await avSession.createAVSession(this.context, 'Qtube', 'video');
+      const session = await avSession.createAVSession(this.context, 'Tudoupi', 'video');
       try {
         session.on('play', () => this.control(true));
         session.on('pause', () => this.control(false));

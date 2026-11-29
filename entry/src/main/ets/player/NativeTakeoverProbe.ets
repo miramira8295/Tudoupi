@@ -56,7 +56,7 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
   private onCompleted?: () => void;
   private onStarted?: () => void;
   private onFailure?: () => void;
-  private title: string = 'Qtube MP4';
+  private title: string = 'Tudoupi MP4';
 
   constructor(handler: webview.NativeMediaPlayerHandler | undefined, surfaceId: string, muted: boolean,
     context: common.UIAbilityContext, fragments?: Uint8Array, streamUrl?: string, background?: BackgroundPlayback, autoplay: boolean = true) {

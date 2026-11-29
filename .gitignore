@@ -16,3 +16,5 @@ local.properties
 *.pem
 *.pfx
 /entry/src/main/cpp/third_party/mpv/libqtube_mpv.so
+
+.cache/

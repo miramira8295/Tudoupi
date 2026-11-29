@@ -2,6 +2,7 @@ import { http } from '@kit.NetworkKit';
 import { parseVideoId } from '../player/YouTubeLink';
 import { ApiKey } from './ApiKey';
 import { Video } from './Models';
+import { ProxyHttp } from '../network/ProxyHttp';
 
 interface SearchItem {
   id?: SearchId;
@@ -153,6 +154,7 @@ export class YouTubeApi {
         connectTimeout: 5000,
         readTimeout: 8000
       };
+      ProxyHttp.applyProxyToOptions(options, base + path);
       if (!this.fixture) {
         options.header = { 'X-Goog-Api-Key': key };
       }

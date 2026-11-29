@@ -29,8 +29,8 @@ export struct NativeBrowsePage {
   onVideo: (card: HomeCard) => void = () => {};
   onBrowse: (path: string, title: string) => void = () => {};
   onSignIn: () => void = () => {};
-  onDownloads: () => void = () => {};
   onProfile: (profile?: BrowseSnapshot) => void = () => {};
+  onFeedScroll: (offset: number) => void = () => {};
   @Builder emptySettings() {}
   @BuilderParam mineSettings: () => void = this.emptySettings;
   private web: webview.WebviewController = new webview.WebviewController();
@@ -152,7 +152,7 @@ export struct NativeBrowsePage {
 
   private async more(): Promise<void> {
     const before = this.snapshot;
-    if (!before || this.busy || this.paging || this.noMore || !before.cards.length) {
+    if (this.section === 'mine' || !before || this.busy || this.paging || this.noMore || !before.cards.length) {
       return;
     }
     const generation = this.generation;
@@ -299,23 +299,7 @@ export struct NativeBrowsePage {
       Text(this.snapshot?.description).fontSize(13).fontColor(MUTED).width('100%').maxLines(4)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
-    if (this.section === 'mine') {
-      Scroll() {
-        Row({ space: 8 }) {
-          if (this.snapshot?.signedIn) {
-            this.linkButton({ title: tr('历史记录', this.uiLocale), path: '/feed/history', avatar: '' })
-            this.linkButton({ title: tr('播放列表', this.uiLocale), path: '/feed/playlists', avatar: '' })
-            this.linkButton({ title: tr('稍后观看', this.uiLocale), path: '/playlist?list=WL', avatar: '' })
-          }
-          Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-            Row({ space: 7 }) {
-              SymbolGlyph($r('sys.symbol.arrow_down_to_line')).fontSize(15).fontColor([this.accent])
-              Text(tr('下载', this.uiLocale)).fontSize(13).fontColor(this.accent)
-            }.padding({ left: 11, right: 11 })
-          }.height(37).backgroundColor($r('app.color.page_raised')).onClick(() => this.onDownloads())
-        }
-      }.width('100%').align(Alignment.TopStart).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
-    } else if (this.section === 'subscriptions' && this.snapshot?.signedIn) {
+    if (this.section === 'subscriptions' && this.snapshot?.signedIn) {
       Row() {
         this.linkButton({ title: tr('全部频道', this.uiLocale), path: '/feed/channels', avatar: '' })
       }.width('100%')
@@ -367,39 +351,43 @@ export struct NativeBrowsePage {
             if (this.section === 'mine') {
               this.mineSettings()
             }
-            if (this.message) {
-              Row({ space: 8 }) {
-                Text(this.message).fontSize(14).fontColor(MUTED)
-                Button(tr('重试', this.uiLocale), { type: ButtonType.Capsule }).fontColor(this.accent).height(35)
-                  .backgroundColor($r('app.color.page_raised')).onClick(() => this.refresh())
-              }.width('100%')
+            if (this.section !== 'mine') {
+              if (this.message) {
+                Row({ space: 8 }) {
+                  Text(this.message).fontSize(14).fontColor(MUTED)
+                  Button(tr('重试', this.uiLocale), { type: ButtonType.Capsule }).fontColor(this.accent).height(35)
+                    .backgroundColor($r('app.color.page_raised')).onClick(() => this.refresh())
+                }.width('100%')
+              }
+              if (this.busy && !this.snapshot) {
+                LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 30 })
+              } else if (!this.snapshot?.cards.length && !this.snapshot?.links.length &&
+                !this.snapshot?.signedIn && this.section === 'subscriptions' && !this.message) {
+                Text(tr('登录后查看你订阅的频道', this.uiLocale)).fontSize(14).fontColor(MUTED)
+                Button(tr('登录 YouTube', this.uiLocale), { type: ButtonType.Capsule }).height(39).fontColor(Color.White)
+                  .backgroundColor(this.accent).onClick(() => this.onSignIn())
+              } else if (!this.busy && this.snapshot && !this.snapshot.cards.length &&
+                !this.snapshot.links.length && !this.message) {
+                Text(this.section === 'search' ? tr('没有找到结果', this.uiLocale) : tr('暂无可显示的视频', this.uiLocale)).fontSize(14).fontColor(MUTED)
+              }
+              ForEach(this.rows(), (cards: HomeCard[]) => {
+                Row({ space: 10 }) {
+                  ForEach(cards, (card: HomeCard) => {
+                    Column() { qtubeVideoCard(card, () => this.openCard(card), 16 / 9, this.uiLocale) }.layoutWeight(1)
+                  }, (card: HomeCard) => card.id)
+                  if (cards.length === 1) {
+                    Blank().layoutWeight(1)
+                  }
+                }.width('100%').alignItems(VerticalAlign.Top)
+              }, (cards: HomeCard[]) => cards.map(card => card.id).join('|'))
             }
-            if (this.busy && !this.snapshot) {
-              LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 30 })
-            } else if (!this.snapshot?.cards.length && !this.snapshot?.links.length &&
-              !this.snapshot?.signedIn && (this.section === 'mine' || this.section === 'subscriptions') && !this.message) {
-              Text(this.section === 'mine' ? tr('登录后查看你的播放记录和播放列表', this.uiLocale) : tr('登录后查看你订阅的频道', this.uiLocale))
-                .fontSize(14).fontColor(MUTED)
-              Button(tr('登录 YouTube', this.uiLocale), { type: ButtonType.Capsule }).height(39).fontColor(Color.White)
-                .backgroundColor(this.accent).onClick(() => this.onSignIn())
-            } else if (!this.busy && this.snapshot && !this.snapshot.cards.length &&
-              !this.snapshot.links.length && this.section !== 'mine' && !this.message) {
-              Text(this.section === 'search' ? tr('没有找到结果', this.uiLocale) : tr('暂无可显示的视频', this.uiLocale)).fontSize(14).fontColor(MUTED)
-            }
-            ForEach(this.rows(), (cards: HomeCard[]) => {
-              Row({ space: 10 }) {
-                ForEach(cards, (card: HomeCard) => {
-                  Column() { qtubeVideoCard(card, () => this.openCard(card), 16 / 9, this.uiLocale) }.layoutWeight(1)
-                }, (card: HomeCard) => card.id)
-                if (cards.length === 1) {
-                  Blank().layoutWeight(1)
-                }
-              }.width('100%').alignItems(VerticalAlign.Top)
-            }, (cards: HomeCard[]) => cards.map(card => card.id).join('|'))
           }.width('100%').alignItems(HorizontalAlign.Start).padding({
             top: 13, left: 14, right: 14, bottom: this.bottomPadding
           })
         }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off).onReachEnd(() => this.more())
+          .onDidScroll((_xOffset: number, yOffset: number, _scrollState: ScrollState) => {
+            this.onFeedScroll(yOffset);
+          })
       }.width('100%').height('100%').onRefreshing(() => this.refresh(true))
     }.width('100%').height('100%').backgroundColor($r('app.color.page_surface'))
   }

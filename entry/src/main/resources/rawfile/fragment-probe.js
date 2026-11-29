@@ -9,7 +9,185 @@
     parent !== window && new URLSearchParams(location.search).get('origin') === appOrigin;
   const isPlayer = parent === window && (location.href === testPage ||
     (location.origin === appOrigin && location.pathname === '/watch-player'));
-  if (!isClip && !isPlayer) return;
+  const isWatchSource = parent === window && location.origin === 'https://www.youtube.com' &&
+    location.pathname === '/watch' && globalThis.qtubeWatchSource === true;
+  if (!isClip && !isPlayer && !isWatchSource) return;
+
+  if (isWatchSource) {
+    // The desktop watch page replaces the blocked /embed/ source. Narrow the
+    // advertised formats to AVC video + AAC audio and expose the same control
+    // surface the embed player page used to provide.
+    const params = new URLSearchParams(location.search);
+    const isOtherVideoCodec = type => typeof type === 'string' &&
+      (/^video\/webm(?:\s*;|\s*$)/i.test(type) ||
+        /(?:^|[\s,="'])(?:vp0?[89]|av01|av1)(?=[.\s,"';]|$)/i.test(type));
+    const isOtherAudioCodec = type => typeof type === 'string' &&
+      (/^audio\/webm/i.test(type) || /^audio\/mp4;[^]*opus/i.test(type));
+    const blocked = type => isOtherVideoCodec(type) || isOtherAudioCodec(type);
+    const mediaSource = window.MediaSource;
+    const isTypeSupported = mediaSource?.isTypeSupported;
+    if (typeof isTypeSupported === 'function') {
+      mediaSource.isTypeSupported = function(type) {
+        return !blocked(type) && isTypeSupported.apply(this, arguments);
+      };
+    }
+    const media = HTMLMediaElement.prototype;
+    const canPlayType = media.canPlayType;
+    media.canPlayType = function(type) {
+      return blocked(type) ? '' : canPlayType.apply(this, arguments);
+    };
+    const capabilities = navigator.mediaCapabilities;
+    const decodingInfo = capabilities?.decodingInfo;
+    if (typeof decodingInfo === 'function') {
+      capabilities.decodingInfo = function(config) {
+        if (blocked(config?.video?.contentType) || blocked(config?.audio?.contentType)) {
+          return Promise.resolve({ supported: false, smooth: false, powerEfficient: false,
+            keySystemAccess: null, configuration: config });
+        }
+        return decodingInfo.apply(this, arguments);
+      };
+    }
+    const play = media.play;
+    media.play = function() {
+      if (this.tagName === 'VIDEO' && typeof this.closest === 'function' && this.closest('#movie_player')) {
+        this.muted = true;
+      }
+      return play.apply(this, arguments);
+    };
+    window.qtubeRequestedVideoStart = Number(params.get('qtubeStart')) || 0;
+    window.qtubeRequestedVideoHeight = Number(params.get('qtubeHeight')) || 0;
+    const playerOf = () => document.getElementById('movie_player');
+    const adShowing = () => playerOf()?.classList.contains('ad-showing') === true;
+    const seekSource = seconds => {
+      const player = playerOf();
+      if (player && typeof player.seekTo === 'function' && Number.isFinite(seconds)) {
+        try { player.seekTo(seconds, true); } catch (_) {}
+      }
+    };
+    let refillTimer;
+    window.qtubeRequestMore = (seconds, refill = false) => {
+      const player = playerOf();
+      if (!player || typeof player.seekTo !== 'function' || !Number.isFinite(seconds)) return;
+      seekSource(seconds);
+      if (refill) {
+        try { player.playVideo(); } catch (_) {}
+        clearTimeout(refillTimer);
+        refillTimer = setTimeout(() => {
+          const current = playerOf();
+          if (current && !adShowing()) {
+            try { current.pauseVideo(); } catch (_) {}
+          }
+        }, 1800);
+      }
+    };
+    window.qtubeSeekSourceForQuality = seconds => seekSource(seconds);
+    window.qtubeIdleSource = () => {
+      const player = playerOf();
+      if (player) {
+        try { player.pauseVideo(); } catch (_) {}
+      }
+    };
+    window.qtubeCommitBackground = () => {
+      window.qtubeIdleSource();
+      return true;
+    };
+    const qualityTokens = ['highres', 'hd2160', 'hd1440', 'hd1080', 'hd720',
+      'large', 'medium', 'small', 'tiny'];
+    const preferredQuality = params.get('qtubeQuality') || globalThis.qtubePreferredQuality || '';
+    let selectedQuality = '';
+    let qualities = [];
+    const selectQuality = () => {
+      const player = playerOf();
+      if (!player || typeof player.getAvailableQualityLevels !== 'function') return;
+      const available = player.getAvailableQualityLevels();
+      if (!Array.isArray(available) || !available.length) return;
+      const allowed = qualityTokens.filter(level => available.includes(level));
+      if (allowed.length && allowed.join(',') !== qualities.join(',')) {
+        qualities = allowed;
+      }
+      if (!preferredQuality || preferredQuality === 'auto') return;
+      const index = qualityTokens.indexOf(preferredQuality);
+      if (index < 0) return;
+      const selected = qualityTokens.slice(index).find(level => available.includes(level));
+      if (selected && selected !== selectedQuality && typeof player.setPlaybackQualityRange === 'function') {
+        try {
+          player.setPlaybackQualityRange(selected, selected);
+          selectedQuality = selected;
+        } catch (_) {}
+      }
+    };
+    addEventListener('loadedmetadata', selectQuality, true);
+    addEventListener('canplay', selectQuality, true);
+    addEventListener('playing', selectQuality, true);
+    let autoplayStarted = false;
+    const autoplayTimer = setInterval(() => {
+      const player = playerOf();
+      if (!player || typeof player.getPlayerState !== 'function') return;
+      const video = document.querySelector('#movie_player video');
+      if (video) video.muted = true;
+      if (!player.getPlayerResponse?.()?.videoDetails) return;
+      const state = player.getPlayerState();
+      if (state === 1 || state === 3) autoplayStarted = true;
+      if (autoplayStarted) {
+        clearInterval(autoplayTimer);
+        return;
+      }
+      try { player.playVideo(); } catch (_) {}
+    }, 400);
+    let videoError = 0;
+    addEventListener('error', event => {
+      const target = event.target;
+      if (target instanceof HTMLVideoElement && target.closest('#movie_player') && !adShowing()) {
+        videoError = target.error?.code || 0;
+      }
+    }, true);
+    window.videoLinkPlayer = {
+      state() {
+        const player = playerOf();
+        const ready = !!(player && typeof player.getPlayerState === 'function' &&
+          player.getPlayerResponse?.()?.videoDetails);
+        if (ready) selectQuality();
+        let error = videoError;
+        if (ready && !error) {
+          const status = player.getPlayerResponse?.()?.playabilityStatus?.status;
+          if (status === 'ERROR' || status === 'LOGIN_REQUIRED') error = 150;
+          else if (status === 'UNPLAYABLE' || status === 'LIVE_STREAM_OFFLINE') error = 100;
+        }
+        return { ready, state: ready ? player.getPlayerState() ?? -1 : -1,
+          seconds: ready ? player.getCurrentTime?.() || 0 : 0,
+          duration: ready ? player.getDuration?.() || 0 : 0,
+          error, rate: ready ? player.getPlaybackRate?.() || 1 : 1,
+          rates: ready ? player.getAvailablePlaybackRates?.() || [1] : [1],
+          captionSize: -9, qualities, pipReady: false, videoCodec: 'avc',
+          pipStatus: '', pipDetail: '', pipSequence: 0 };
+      },
+      toggle() {
+        const player = playerOf();
+        if (!player) return false;
+        const state = player.getPlayerState?.();
+        if (state === 1 || state === 3) player.pauseVideo();
+        else player.playVideo();
+        return true;
+      },
+      setPlaying(playing) {
+        const player = playerOf();
+        if (!player) return false;
+        const state = player.getPlayerState?.();
+        if (playing && state !== 1 && state !== 3) player.playVideo();
+        if (!playing && (state === 1 || state === 3)) player.pauseVideo();
+        return true;
+      },
+      setRate(rate) {
+        const player = playerOf();
+        if (!player || !(player.getAvailablePlaybackRates?.() || []).includes(rate)) return false;
+        player.setPlaybackRate(rate);
+        return true;
+      },
+      seek(seconds) { seekSource(seconds); return true; },
+      setCaptionSize() { return false; },
+      requestPip() {}
+    };
+  }
 
   const limit = 12 * 1024 * 1024;
   const tracks = { audio: [], video: [] };
@@ -70,7 +248,8 @@
     sourceBuffer.appendBuffer = function(data) {
       append.call(this, data);
       const part = kinds.get(this);
-      if (isClip && rolling && document.getElementById('movie_player')?.classList.contains('ad-showing')) return;
+      if ((isClip || isWatchSource) && rolling &&
+          document.getElementById('movie_player')?.classList.contains('ad-showing')) return;
       if (!part || (audioRelay && part !== 'audio') || stopped || data.byteLength === 0 || data.byteLength > limit) return;
       const view = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) :
         new Uint8Array(data);
@@ -80,21 +259,23 @@
     };
   }
 
-  if (isClip || location.href === testPage) {
+  if (isClip || isWatchSource || location.href === testPage) {
     installCapture();
     addEventListener('encrypted', () => {
       stopCapture();
       if (isClip) parent.postMessage({ qtubeEncryptedProbe: true }, appOrigin);
     }, true);
   }
-  if (!isPlayer) return;
-  addEventListener('message', event => {
-    const frame = document.querySelector('#player');
-    if (event.origin !== 'https://www.youtube.com' || !frame || event.source !== frame.contentWindow ||
-        !isEmbed(new URL(frame.src).pathname)) return;
-    if (event.data?.qtubeEncryptedProbe) stopCapture();
-    if (event.data?.qtubeTestTrack) accept(event.data.qtubeTestTrack, event.data.bytes);
-  });
+  if (!isPlayer && !isWatchSource) return;
+  if (isPlayer) {
+    addEventListener('message', event => {
+      const frame = document.querySelector('#player');
+      if (event.origin !== 'https://www.youtube.com' || !frame || event.source !== frame.contentWindow ||
+          !isEmbed(new URL(frame.src).pathname)) return;
+      if (event.data?.qtubeEncryptedProbe) stopCapture();
+      if (event.data?.qtubeTestTrack) accept(event.data.qtubeTestTrack, event.data.bytes);
+    });
+  }
 
   function ascii(bytes, start) {
     return String.fromCharCode(...bytes.subarray(start, start + 4));

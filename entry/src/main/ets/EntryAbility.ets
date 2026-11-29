@@ -3,6 +3,7 @@ import { UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { updateSystemUiLanguage } from './i18n/UiLanguage';
+import { NetworkProxyConfig } from './network/NetworkProxyConfig';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want): void {
@@ -21,8 +22,23 @@ export default class EntryAbility extends UIAbility {
       this.context.applicationInfo.debug && want.parameters?.videoLinkFixture === true);
     AppStorage.setOrCreate('videoLinkCacheOnly',
       this.context.applicationInfo.debug && want.parameters?.videoLinkCacheOnly === true);
-    if (this.context.applicationInfo.debug && want.parameters?.videoLinkInspect === true) {
+    if (this.context.applicationInfo.debug) {
       webview.WebviewController.setWebDebuggingAccess(true);
+    }
+    this.initNetworkProxy();
+  }
+
+  /** 启动时应用已保存的代理配置（WebView override / 应用级代理 / SOCKS5 桥）。 */
+  private initNetworkProxy(): void {
+    try {
+      NetworkProxyConfig.init(this.context);
+      const cfg = NetworkProxyConfig.load();
+      NetworkProxyConfig.applySystemAndProviders(cfg)
+        .catch((e: Error) => {
+          hilog.warn(0x0, 'QtubeProxy', 'startup proxy apply failed: %{public}s', e.message);
+        });
+    } catch (e) {
+      hilog.warn(0x0, 'QtubeProxy', 'startup proxy init failed');
     }
   }
 

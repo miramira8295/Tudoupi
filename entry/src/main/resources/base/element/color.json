@@ -63,6 +63,10 @@
     {
       "name": "settings_badge_information",
       "value": "#4473C0"
+    },
+    {
+      "name": "settings_badge_network",
+      "value": "#00A19B"
     }
   ]
 }

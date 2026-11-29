@@ -1,6 +1,7 @@
 import { fileIo } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { HomeCard } from './HomeSnapshot';
+import { ProxyHttp } from '../network/ProxyHttp';
 
 const MAX_THUMBNAIL_BYTES = 280000;
 
@@ -64,14 +65,16 @@ export class HomeThumbnails {
     const dest = this.path(card.id);
     const temp = dest + '.tmp';
     try {
-      const response = await client.request(card.image, {
+      const options: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: 3500,
         readTimeout: 4500,
         maxLimit: MAX_THUMBNAIL_BYTES,
         usingCache: true
-      });
+      };
+      ProxyHttp.applyProxyToOptions(options, card.image);
+      const response = await client.request(card.image, options);
       if (response.responseCode !== 200 || !(response.result instanceof ArrayBuffer) ||
         response.result.byteLength < 128 || response.result.byteLength > MAX_THUMBNAIL_BYTES) {
         return;
