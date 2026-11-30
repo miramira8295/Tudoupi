@@ -18,3 +18,10 @@ local.properties
 /entry/src/main/cpp/third_party/mpv/libqtube_mpv.so
 
 .cache/
+
+.deveco/
+.uitest/
+.verify-shots/
+live_hilog*.txt
+scr*.jpeg
+scr*_analysis.json

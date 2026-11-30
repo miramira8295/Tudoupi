@@ -5,6 +5,34 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { image } from '@kit.ImageKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 
+// 一个 Ability 仅允许存在一个 AVSession，且 destroy 是异步接口：页面切换
+// （自动连播/点开推荐）时旧页 close() 排队的 destroy 尚未完成，新页
+// createAVSession 会失败，错误被吞掉后该视频的 AVSession 与长时任务永久
+// 缺失，后台音频随之中断。全局串行链保证 destroy 先于下一次 create 完成；
+// 创建重试兜底残余竞态。另外原生 IsValid() 要求 speed > 0（见
+// publishPlaybackState）。
+let avSessionGate: Promise<void> = Promise.resolve();
+
+const AVSESSION_CREATE_ATTEMPTS = 6;
+const AVSESSION_RETRY_DELAY_MS = 400;
+
+async function createVideoSession(context: common.UIAbilityContext): Promise<avSession.AVSession> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await avSession.createAVSession(context, 'Tudoupi', 'video');
+    } catch (error) {
+      const err = error as BusinessError;
+      if (attempt >= AVSESSION_CREATE_ATTEMPTS - 1) {
+        throw new Error(`avsession create failed after ${AVSESSION_CREATE_ATTEMPTS} attempts: `
+          + `${err.code} ${err.message ?? ''}`);
+      }
+      hilog.warn(0x0, 'VideoLink', 'AVSession create attempt %{public}d failed code=%{public}d',
+        attempt, err.code);
+      await new Promise<void>(resolve => setTimeout(resolve, AVSESSION_RETRY_DELAY_MS));
+    }
+  }
+}
+
 export class BackgroundPlayback {
   private session?: avSession.AVSession;
   private taskId?: number;
@@ -82,12 +110,22 @@ export class BackgroundPlayback {
     if (title && this.title !== title) {
       this.setPresentation(title, this.artist, this.artwork);
     }
-    if (this.playing === playing) {
+    // apply 失败过（会话/长时任务缺失）时，同样的播放态也要重试 apply，
+    // 否则错误被吞掉后该视频后台音频永久失效。
+    if (this.playing === playing && !(playing && this.applyFailed)) {
       return this.queue;
     }
     this.playing = playing;
-    this.queue = this.queue.then(() => this.apply(playing)).catch((error: BusinessError) => {
-      hilog.warn(0x0, 'VideoLink', 'Background audio registration error %{public}d', error.code);
+    this.queue = this.queue.then(() => this.apply(playing)).then(() => {
+      if (playing) {
+        this.applyFailed = false;
+      }
+    }).catch((error: BusinessError) => {
+      if (playing) {
+        this.applyFailed = true;
+      }
+      hilog.warn(0x0, 'VideoLink', 'Background audio registration error: %{public}s',
+        error.message ?? `${error.code}`);
     });
     return this.queue;
   }
@@ -110,11 +148,19 @@ export class BackgroundPlayback {
     });
   }
 
+  private applyFailed: boolean = false;
+
   close(): void {
     this.update(false, '');
     this.queue = this.queue.then(async () => {
-      await this.session?.destroy();
+      const session = this.session;
       this.session = undefined;
+      if (session) {
+        // destroy 排入全局串行链：新页的 createAVSession 会等它完成。
+        const release = avSessionGate.then(() => session.destroy());
+        avSessionGate = release.catch(() => {});
+        await release.catch(() => {});
+      }
     }).catch(() => {});
   }
 
@@ -142,10 +188,13 @@ export class BackgroundPlayback {
   private async publishPlaybackState(playing: boolean): Promise<void> {
     const now = Date.now();
     this.lastTimelineUpdate = now;
+    // 原生校验 AVPlaybackState::IsValid() 强制 speed > 0（暂停时传 0 或缺省
+    // 均以 "SetAVPlaybackState failed : native invalid parameters" 401 拒绝），
+    // 暂停态也必须携带正的 speed。
     const state: avSession.AVPlaybackState = {
       state: playing ? avSession.PlaybackState.PLAYBACK_STATE_PLAY : avSession.PlaybackState.PLAYBACK_STATE_PAUSE,
       position: { elapsedTime: this.positionMs, updateTime: now },
-      speed: playing ? this.speed : 0
+      speed: this.speed
     };
     if (this.durationMs > 0) {
       state.duration = this.durationMs;
@@ -167,21 +216,30 @@ export class BackgroundPlayback {
       return;
     }
     if (!this.session) {
-      const session = await avSession.createAVSession(this.context, 'Tudoupi', 'video');
-      try {
-        session.on('play', () => this.control(true));
-        session.on('pause', () => this.control(false));
-        session.on('stop', () => this.control(false));
-        if (this.seekTo) {
-          session.on('seek', (milliseconds: number) => this.seekTo?.(milliseconds / 1000));
+      // 创建排入全局串行链：等待旧页排在前面的 destroy 完成后再创建。
+      const creation = avSessionGate.then(async () => {
+        if (!this.playing || this.session) {
+          return;
         }
-        await session.setBackgroundPlayMode(avSession.BackgroundPlayMode.ENABLE_BACKGROUND_PLAY);
-        await session.activate();
-        this.session = session;
-      } catch (error) {
-        await session.destroy().catch(() => {});
-        throw new Error(String(error));
-      }
+        const session = await createVideoSession(this.context);
+        try {
+          session.on('play', () => this.control(true));
+          session.on('pause', () => this.control(false));
+          session.on('stop', () => this.control(false));
+          if (this.seekTo) {
+            session.on('seek', (milliseconds: number) => this.seekTo?.(milliseconds / 1000));
+          }
+          await session.setBackgroundPlayMode(avSession.BackgroundPlayMode.ENABLE_BACKGROUND_PLAY);
+          await session.activate();
+          this.session = session;
+        } catch (error) {
+          await session.destroy().catch(() => {});
+          const err = error as BusinessError;
+          throw new Error(`avsession setup failed: ${err.code} ${err.message ?? ''}`);
+        }
+      });
+      avSessionGate = creation.catch(() => {});
+      await creation;
     }
     await this.publishMetadata().catch((error: BusinessError) => {
       hilog.warn(0x0, 'QtubeRelay', 'Media metadata update failed code=%{public}d', error.code);

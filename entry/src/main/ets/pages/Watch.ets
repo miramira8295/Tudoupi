@@ -6,6 +6,7 @@ import { webview } from '@kit.ArkWeb';
 import { image } from '@kit.ImageKit';
 import { http } from '@kit.NetworkKit';
 import { common, Want } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { PiPWindow, uiMaterial, window } from '@kit.ArkUI';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { systemShare } from '@kit.ShareKit';
@@ -19,6 +20,9 @@ import { PlaybackProgress } from '../player/PlaybackProgress';
 import { WatchHistory } from '../player/WatchHistory';
 import { DEFAULT_QUALITY, SettingChoice, STREAM_QUALITIES, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { MpvControlPlayer } from '../player/MpvControlPlayer';
+import { findActiveSubtitleText, parseJson3Subtitles, SubtitleCue } from '../player/SubtitleParser';
+import { buildYoutubeCookie, fetchSubtitleTracks, fetchTrackCues, pickSubtitleTrack, pickOriginalTrack, SubtitleTrack, subtitleTrackLabel } from '../player/SubtitleTracks';
+import { translateSubtitleCues } from '../player/SubtitleTranslator';
 import { FragmentPlaylist } from '../player/FragmentPlaylist';
 import { BackgroundPlayback } from '../player/BackgroundPlayback';
 import { EMBED_ORIGIN, parseVideoId } from '../player/YouTubeLink';
@@ -27,7 +31,9 @@ import { ShortsCounts } from '../feed/ShortsFeed';
 import { decodeWatchComments, decodeWatchDetails, readWatchComments, readWatchDetails, readWatchReplies, RelatedVideo,
   postWatchReply, requestWatchComments, toggleWatchAction, watchCommentAction, WatchCommentsPage, WatchDetails, WebComment }
   from '../player/WatchDetails';
-import { googleLanguageOf, googleTranslate } from '../player/CommentTranslate';
+import { googleLanguageOf, translateCommentBatch } from '../player/CommentTranslate';
+import { decodeLiveChatResult, decodeLiveChatToken, decodeLiveViewerCount, fetchLiveChat, LiveChatMessage,
+  LiveChatPage, readLiveChatContinuation, readLiveViewerCount, sendLiveChatMessage } from '../player/LiveChat';
 import { PIP_FRAME_SCRIPT, PIP_ORIGINS } from '../player/PictureInPicture';
 import { decodePlayer, playerPage, PlayerState, READ_PLAYER } from '../player/OfficialPlayer';
 
@@ -43,6 +49,39 @@ const COMMENT_LINE = $r('app.color.page_rule');
 const DETAIL_GLASS_BORDER = $r('app.color.glass_outline');
 const VIDEO_CONTROLS_TIMEOUT = 3500;
 const CAPTION_SIZES: number[] = [-1, 0, 1, 2, 3];
+
+/** 已抓取/已翻译字幕缓存：同一视频重进、开关字幕、重选轨时免重复抓取+翻译。 */
+const SUBTITLE_CACHE_LIMIT = 12;
+const subtitleCueCache: Map<string, SubtitleCue[]> = new Map();
+const subtitleCacheOrder: string[] = [];
+
+function subtitleCacheKey(videoId: string, track: SubtitleTrack): string {
+  return `${videoId}|${track.languageCode}|${track.kind}|${track.autoTranslated ? 'auto' : 'raw'}`;
+}
+
+function getSubtitleCache(videoId: string, track: SubtitleTrack): SubtitleCue[] | undefined {
+  if (videoId.length === 0) {
+    return undefined;
+  }
+  return subtitleCueCache.get(subtitleCacheKey(videoId, track));
+}
+
+function putSubtitleCache(videoId: string, track: SubtitleTrack, cues: SubtitleCue[]): void {
+  if (videoId.length === 0 || cues.length === 0) {
+    return;
+  }
+  const key = subtitleCacheKey(videoId, track);
+  if (!subtitleCueCache.has(key)) {
+    subtitleCacheOrder.push(key);
+  }
+  subtitleCueCache.set(key, cues);
+  while (subtitleCacheOrder.length > SUBTITLE_CACHE_LIMIT) {
+    const drop = subtitleCacheOrder.shift();
+    if (drop !== undefined) {
+      subtitleCueCache.delete(drop);
+    }
+  }
+}
 
 export class WatchNavigation {
   back: () => boolean = () => false;
@@ -141,6 +180,20 @@ export struct WatchPage {
   @State rates: number[] = [1];
   @State captionSize: number = -9;
   @State captionsRequested: boolean = false;
+  @State subtitlesEnabled: boolean = AppStorage.get<boolean>('qtubeSubtitlesEnabled') !== false;
+  @State subtitleTracks: SubtitleTrack[] = [];
+  @State subtitleCues: SubtitleCue[] = [];
+  @State subtitleText: string = '';
+  @State subtitleBusy: boolean = false;
+  @State subtitleTrackLabel: string = '';
+  @State subtitleFailed: boolean = false;
+  private subtitleVideoId: string = '';
+  private subtitleSeq: number = 0;
+  private subtitlePotRetry: number = 0;
+  private subtitleTimer: number = -1;
+  private activeSubtitleTrack?: SubtitleTrack;
+  private lastSubtitlePollPos: number = -1;
+  private lastSubtitleWall: number = 0;
   @State channel: string = '';
   @State channelAvatar: string = '';
   private channelPath: string = '';
@@ -174,6 +227,32 @@ export struct WatchPage {
   @State commentCount: string = '';
   @State commentNotice: string = '';
   @State commentTranslations: Record<string, string> = {};
+  @State commentShowOriginal: Record<string, boolean> = {};
+  @State liveChatOpen: boolean = false;
+  @State liveMessages: LiveChatMessage[] = [];
+  @State liveChatBusy: boolean = false;
+  @State liveChatNotice: string = '';
+  @State liveChatFailed: boolean = false;
+  @State liveFollowTail: boolean = true;
+  @State liveOverlayOn: boolean = AppStorage.get<boolean>('qtubeLiveOverlay') !== false;
+  @State liveDraft: string = '';
+  @State liveSendBusy: boolean = false;
+  @State liveSendFeedback: string = '';
+  @State liveViewers: string = '';
+  private liveChatContinuation: string = '';
+  private liveReloadContinuation: string = '';
+  private liveChatVideoId: string = '';
+  private liveChatRunning: boolean = false;
+  private liveChatGeneration: number = 0;
+  private liveChatTimer: number = -1;
+  private liveFailures: number = 0;
+  private liveReconnects: number = 0;
+  private liveViewersReadAt: number = 0;
+  private liveChatScroller: Scroller = new Scroller();
+  @State titleTranslation: string = '';
+  @State titleShowOriginal: boolean = false;
+  private titleTranslationBusy: boolean = false;
+  private titleTranslatedSource: string = '';
   private translationQueue: WebComment[] = [];
   private translatedCommentIds: Set<string> = new Set<string>();
   private failedCommentIds: Set<string> = new Set<string>();
@@ -238,6 +317,18 @@ export struct WatchPage {
   private nativeStartAt: number = 0;
   private lastNativeProgress: number = 0;
   private retriedNativePlayback: boolean = false;
+  private nativeLoadRetries: number = 0;
+  private liveQualityAdjusted: boolean = false;
+  private liveBufferSince: number = 0;
+  private liveBufferEpisodes: number[] = [];
+  private liveQualityAt: number = 0;
+  private playerLoadRetries: number = 0;
+  private playerRetryTimer: number = -1;
+  @State initialLoadDone: boolean = false;
+  @State detailsAllowed: boolean = false;
+  private detailsTimer: number = -1;
+  private pendingUnmute: boolean = false;
+  private readyReported: boolean = false;
   private webRecoveryUntil: number = 0;
   private nativeSurfaceId: string = '';
   private nativeSurfaceWidth: number = 0;
@@ -327,6 +418,14 @@ export struct WatchPage {
       pip?.stopPiP().catch(() => {});
       this.shortsWindowActive = false;
       this.shortsImmersive = false;
+      this.stopLiveChat();
+      try {
+        // 被切走的页面：静音并暂停网页播放器，避免与当前视频出声/抢带宽。
+        this.controller.setAudioMuted(true);
+        this.controller.runJavaScript('window.videoLinkPlayer?.setPlaying(false)').catch(() => {});
+      } catch (_) {
+        // The web controller may not be attached (local playback).
+      }
       if (this.nativeVisible && native?.isActive()) {
         this.onShortProgress(this.initialVideo.id, native.currentTime());
         native.setPlayingFromSession(false);
@@ -339,6 +438,15 @@ export struct WatchPage {
       return;
     }
     this.activatePlaybackContext();
+    if (!this.usesNativePlayback()) {
+      // 预加载的下一个短视频切入时：恢复声音并起播（由 pollPlayer 就绪后触发）。
+      this.pendingUnmute = true;
+      try {
+        this.controller.setAudioMuted(false);
+      } catch (_) {
+        // The web controller may not be attached yet.
+      }
+    }
     const native = this.nativeControl;
     if (native instanceof MpvControlPlayer && native.isActive()) {
       native.setBackgroundPlayback(this.backgroundPlayback);
@@ -350,7 +458,7 @@ export struct WatchPage {
         hilog.info(0, 'QtubeShorts', 'Promoted buffered media');
       }
     } else if (this.playerError) {
-      this.openLink(this.params?.id || '');
+      this.manualPlayerRetry();
     }
   }
 
@@ -378,6 +486,10 @@ export struct WatchPage {
     }
     this.saveCheckpoint(true);
     this.stopPlayerPolling();
+    if (this.detailsTimer >= 0) {
+      clearTimeout(this.detailsTimer);
+      this.detailsTimer = -1;
+    }
     this.backgroundPlayback?.close();
     this.artworkUrl = '';
     this.mediaArtwork = undefined;
@@ -385,9 +497,11 @@ export struct WatchPage {
     this.closeRelay();
     this.stopDetails();
     this.stopComments();
+    this.stopLiveChat();
     this.resetCommentTranslations();
     clearTimeout(this.controlsTimer);
     clearTimeout(this.playerTapTimer);
+    this.stopSubtitleTimer();
   }
 
   private publishMediaPresentation(): void {
@@ -482,6 +596,7 @@ export struct WatchPage {
 
   private showDetails(details: WatchDetails): void {
     this.title = details.title || this.title;
+    this.scheduleTitleTranslation();
     this.channel = details.channel;
     if (details.channelPath && isNativeBrowsePath(details.channelPath)) {
       this.channelPath = details.channelPath;
@@ -507,6 +622,7 @@ export struct WatchPage {
     if (!this.commentsOpen && this.comments.length < details.comments.length) {
       this.comments = details.comments;
     }
+    this.maybeStartLiveChat();
   }
 
   private stopComments(): void {
@@ -516,6 +632,332 @@ export struct WatchPage {
       this.commentTimer = -1;
     }
     this.commentsBusy = false;
+  }
+
+  /** 直播检测到后启动实时聊天轮询（幂等：重复调用受运行态守卫）。 */
+  private maybeStartLiveChat(): void {
+    if (!this.liveChat || this.standby || !this.detailsReady || !this.params?.id) {
+      return;
+    }
+    if (this.liveChatRunning && this.liveChatVideoId === this.params.id) {
+      return;
+    }
+    this.startLiveChat();
+  }
+
+  private startLiveChat(): void {
+    const id = this.params?.id || '';
+    if (!id) {
+      return;
+    }
+    this.stopLiveChat();
+    this.liveChatVideoId = id;
+    this.liveChatRunning = true;
+    this.liveChatBusy = true;
+    this.liveChatFailed = false;
+    this.liveChatNotice = '';
+    this.liveFailures = 0;
+    this.liveReconnects = 0;
+    this.liveViewers = '';
+    this.liveViewersReadAt = 0;
+    this.liveChatContinuation = '';
+    this.liveReloadContinuation = '';
+    this.connectLiveChat(this.liveChatGeneration, 0);
+  }
+
+  private retryLiveChat(): void {
+    this.liveChatRunning = false;
+    this.liveMessages = [];
+    this.liveChatNotice = '';
+    this.liveChatFailed = false;
+    this.maybeStartLiveChat();
+  }
+
+  private stopLiveChat(): void {
+    this.liveChatGeneration++;
+    this.liveChatRunning = false;
+    this.liveChatBusy = false;
+    if (this.liveChatTimer >= 0) {
+      clearTimeout(this.liveChatTimer);
+      this.liveChatTimer = -1;
+    }
+  }
+
+  /** 从隐藏 watch 页的 ytInitialData 里挖直播聊天 continuation，最多重试约 17 秒。 */
+  private async connectLiveChat(generation: number, attempt: number): Promise<void> {
+    if (generation !== this.liveChatGeneration || !this.detailsReady) {
+      return;
+    }
+    try {
+      const raw = await this.detailsController.runJavaScript(readLiveChatContinuation());
+      const token = decodeLiveChatToken(raw);
+      if (generation !== this.liveChatGeneration) {
+        return;
+      }
+      if (attempt < 3 || token) {
+        hilog.info(0x0, TAG, 'Live connect attempt=%{public}d raw=%{public}s tokenLen=%{public}d',
+          attempt, raw.slice(0, 90), token.length);
+      }
+      if (token) {
+        this.liveChatContinuation = token;
+        this.liveChatBusy = false;
+        hilog.info(0x0, TAG, 'Live chat connected for %{public}s', this.liveChatVideoId);
+        this.refreshLiveViewers();
+        this.pollLiveChat(generation);
+        return;
+      }
+    } catch (_) {
+      // The watch page can still be hydrating ytInitialData.
+    }
+    if (generation !== this.liveChatGeneration) {
+      return;
+    }
+    if (attempt >= 19) {
+      this.reconnectLiveChat(generation, tr('直播聊天暂不可用', this.uiLocale));
+      return;
+    }
+    this.liveChatTimer = setTimeout(() => this.connectLiveChat(generation, attempt + 1), 900);
+  }
+
+  /**
+   * 静默重连直播聊天：退避（4s/8s/12s）后重新挖 continuation，最多 3 轮；
+   * 预算用尽才显示失败提示，期间界面保持"正在连接"不报错。
+   */
+  private reconnectLiveChat(generation: number, finalNotice: string): void {
+    if (generation !== this.liveChatGeneration) {
+      return;
+    }
+    if (this.liveReconnects >= 3) {
+      this.stopLiveChat();
+      this.liveChatBusy = false;
+      this.liveChatFailed = true;
+      this.liveChatNotice = finalNotice;
+      return;
+    }
+    this.liveReconnects++;
+    const wait = Math.min(4000 * this.liveReconnects, 12000);
+    hilog.warn(0x0, TAG, 'Live chat reconnecting, round %{public}d/3 in %{public}d ms',
+      this.liveReconnects, wait);
+    this.liveChatContinuation = '';
+    this.liveChatBusy = true;
+    this.liveChatFailed = false;
+    this.liveChatNotice = '';
+    this.liveChatTimer = setTimeout(() => {
+      this.liveChatTimer = -1;
+      this.connectLiveChat(generation, 0);
+    }, wait);
+  }
+
+  /**
+   * 在隐藏 watch 页 WebView 里执行 kick 脚本（结果写入 window 变量），
+   * 轮询取回该变量（runJavaScriptExt 不等待 Promise，必须走变量中转）。
+   */
+  private async awaitDetailsScript(kick: string, token: string, iterations: number): Promise<string> {
+    await this.detailsController.runJavaScript(kick);
+    for (let i = 0; i < iterations; i++) {
+      await new Promise<void>(resolve => { setTimeout(resolve, 200); });
+      const result = await this.detailsController.runJavaScriptExt('window.' + token);
+      if (result.getType() !== webview.JsMessageType.STRING) {
+        continue;
+      }
+      let text = result.getString();
+      if (text.startsWith('"')) {
+        try {
+          text = JSON.parse(text) as string;
+        } catch (_) {
+          continue;
+        }
+      }
+      if (text) {
+        return text;
+      }
+    }
+    throw new Error('details script timeout');
+  }
+
+  /** 轮询 get_live_chat：追加新消息、应用删除、跟随返回的 continuation 与节奏。 */
+  private async pollLiveChat(generation: number): Promise<void> {
+    if (generation !== this.liveChatGeneration) {
+      return;
+    }
+    const continuation = this.liveChatContinuation;
+    if (!continuation) {
+      return;
+    }
+    let wait = 2000;
+    try {
+      const raw = await this.awaitDetailsScript(fetchLiveChat(continuation), 'qtubeLiveChatResult', 40);
+      if (generation !== this.liveChatGeneration) {
+        return;
+      }
+      const page = decodeLiveChatResult(raw);
+      if (!page || page.status !== 'ok' || this.liveFailures > 0) {
+        hilog.info(0x0, TAG,
+          'Live poll result=%{public}s msgs=%{public}d fail=%{public}d',
+          raw.slice(0, 100), page ? page.messages.length : -1, this.liveFailures);
+      }
+      if (!page || page.status === 'unavailable') {
+        this.liveFailures++;
+      } else if (page.status === 'invalid') {
+        if (this.liveReloadContinuation && this.liveReloadContinuation !== continuation) {
+          this.liveChatContinuation = this.liveReloadContinuation;
+        } else {
+          this.reconnectLiveChat(generation, tr('直播可能已结束', this.uiLocale));
+          return;
+        }
+      } else {
+        this.liveFailures = 0;
+        this.liveReconnects = 0;
+        this.applyLiveChatPage(page);
+        this.refreshLiveViewers();
+        if (page.continuation) {
+          this.liveChatContinuation = page.continuation;
+        }
+        if (page.reloadContinuation) {
+          this.liveReloadContinuation = page.reloadContinuation;
+        }
+        const timeout = page.timeoutMs > 0 ? page.timeoutMs : 2000;
+        wait = Math.max(1200, Math.min(timeout, 6000));
+      }
+    } catch (_) {
+      this.liveFailures++;
+    }
+    if (generation !== this.liveChatGeneration) {
+      return;
+    }
+    if (this.liveFailures >= 20) {
+      this.reconnectLiveChat(generation, tr('直播聊天暂不可用', this.uiLocale));
+      return;
+    }
+    if (this.liveFailures > 0) {
+      wait = Math.min(1500 * this.liveFailures, 12000);
+    }
+    this.liveChatTimer = setTimeout(() => this.pollLiveChat(generation), wait);
+  }
+
+  private applyLiveChatPage(page: LiveChatPage): void {
+    const known = new Set<string>();
+    for (const message of this.liveMessages) {
+      known.add(message.id);
+    }
+    let next = this.liveMessages.slice();
+    let changed = false;
+    for (const message of page.messages) {
+      if (!message.id || known.has(message.id)) {
+        continue;
+      }
+      if (!message.message.trim() && !message.amount) {
+        continue;
+      }
+      known.add(message.id);
+      next.push(message);
+      changed = true;
+    }
+    if (page.deletedIds.length > 0) {
+      const dropped = new Set<string>();
+      for (const id of page.deletedIds) {
+        dropped.add(id);
+      }
+      const kept = next.filter((message: LiveChatMessage): boolean => !dropped.has(message.id));
+      if (kept.length !== next.length) {
+        next = kept;
+        changed = true;
+      }
+    }
+    while (next.length > 200) {
+      next.shift();
+    }
+    if (!changed) {
+      return;
+    }
+    this.liveMessages = next;
+    if (this.liveFollowTail && this.liveChatOpen) {
+      this.scrollLiveToBottom();
+    }
+  }
+
+  private scrollLiveToBottom(): void {
+    setTimeout(() => {
+      try {
+        this.liveChatScroller.scrollEdge(Edge.Bottom);
+      } catch (_) {
+        // The scroller may not be attached yet.
+      }
+    }, 50);
+  }
+
+  private openLiveChat(): void {
+    this.liveChatOpen = true;
+    this.liveFollowTail = true;
+    this.liveSendFeedback = '';
+    this.maybeStartLiveChat();
+    if (this.liveMessages.length > 0) {
+      this.scrollLiveToBottom();
+    }
+  }
+
+  private closeLiveChat(): void {
+    this.liveChatOpen = false;
+    this.liveSendFeedback = '';
+  }
+
+  private liveOverlayMessages(): LiveChatMessage[] {
+    return this.liveMessages.slice(-3);
+  }
+
+  private liveAuthorPrefix(message: LiveChatMessage): string {
+    return message.author ? message.author + '：' : '';
+  }
+
+  private liveAuthorColor(message: LiveChatMessage): ResourceColor {
+    return message.badge === 'OWNER' || message.badge === 'MODERATOR' ? this.accent : INK;
+  }
+
+  private toggleLiveOverlay(): void {
+    this.liveOverlayOn = !this.liveOverlayOn;
+    AppStorage.setOrCreate('qtubeLiveOverlay', this.liveOverlayOn);
+  }
+
+  /** 定期从隐藏 watch 页读取实时在线人数（45s 一次，DOM 文本由 YouTube 页面自行刷新）。 */
+  private async refreshLiveViewers(): Promise<void> {
+    const now = Date.now();
+    if (this.liveViewersReadAt > 0 && now - this.liveViewersReadAt < 45000) {
+      return;
+    }
+    this.liveViewersReadAt = now;
+    try {
+      const raw = await this.detailsController.runJavaScript(readLiveViewerCount());
+      const text = decodeLiveViewerCount(raw);
+      if (text) {
+        this.liveViewers = text;
+      }
+    } catch (_) {
+      // The watch page may be reloading.
+    }
+  }
+
+  private async sendLiveDraft(): Promise<void> {
+    const message = this.liveDraft.trim();
+    if (!message || this.liveSendBusy || !this.params?.id) {
+      return;
+    }
+    this.liveSendBusy = true;
+    this.liveSendFeedback = '';
+    try {
+      const status = await this.awaitDetailsScript(sendLiveChatMessage(message), 'qtubeLiveSendResult', 60);
+      if (status === 'sent') {
+        this.liveDraft = '';
+        this.liveSendFeedback = tr('已发送', this.uiLocale);
+      } else if (status === 'sign-in') {
+        this.liveSendFeedback = tr('登录 YouTube 后可发言', this.uiLocale);
+      } else {
+        this.liveSendFeedback = tr('暂时无法发送，请稍后再试', this.uiLocale);
+      }
+    } catch (_) {
+      this.liveSendFeedback = tr('暂时无法发送，请稍后再试', this.uiLocale);
+    } finally {
+      this.liveSendBusy = false;
+    }
   }
 
   private async readCommentPreview(id: string): Promise<void> {
@@ -535,6 +977,10 @@ export struct WatchPage {
     // 应用语言切换后旧译文失效，清空后按新目标语言重新自动翻译。
     this.resetCommentTranslations();
     this.syncCommentTranslations();
+    this.titleTranslation = '';
+    this.titleShowOriginal = false;
+    this.titleTranslatedSource = '';
+    this.scheduleTitleTranslation();
   }
 
   private onCommentsListChanged(): void {
@@ -552,6 +998,7 @@ export struct WatchPage {
     this.translatedCommentIds.clear();
     this.failedCommentIds.clear();
     this.commentTranslations = {};
+    this.commentShowOriginal = {};
   }
 
   private syncCommentTranslations(): void {
@@ -566,11 +1013,14 @@ export struct WatchPage {
       all.push(reply);
     }
     const next: Record<string, string> = {};
+    const nextOriginal: Record<string, boolean> = {};
     for (const comment of all) {
       const value = this.commentTranslations[comment.id];
       next[comment.id] = value !== undefined ? value : '';
+      nextOriginal[comment.id] = this.commentShowOriginal[comment.id] === true;
     }
     this.commentTranslations = next;
+    this.commentShowOriginal = nextOriginal;
     this.scheduleCommentTranslations(all);
   }
 
@@ -599,25 +1049,83 @@ export struct WatchPage {
     const target = googleLanguageOf(this.uiLocale);
     const step = async (): Promise<void> => {
       while (runId === this.translationRunId) {
-        const comment = this.translationQueue.shift();
-        if (!comment) {
+        // 整批一起翻译（内部再按字符预算分块），避免逐条请求被 gtx 429 风控。
+        const batch: WebComment[] = [];
+        while (batch.length < COMMENT_PAGE_SIZE && this.translationQueue.length > 0) {
+          const comment = this.translationQueue.shift();
+          if (comment) {
+            this.translatedCommentIds.add(comment.id);
+            batch.push(comment);
+          }
+        }
+        if (batch.length === 0) {
           break;
         }
-        this.translatedCommentIds.add(comment.id);
-        let translated = '';
+        let translated: string[] = [];
         try {
-          translated = (await googleTranslate(comment.message, target)).text;
+          translated = await translateCommentBatch(
+            batch.map((item: WebComment): string => item.message), target);
         } catch (_) {
-          this.failedCommentIds.add(comment.id);
+          for (const comment of batch) {
+            this.failedCommentIds.add(comment.id);
+          }
         }
         if (runId !== this.translationRunId) {
           return;
         }
-        this.commentTranslations[comment.id] = translated;
+        for (let i = 0; i < batch.length; i++) {
+          this.commentTranslations[batch[i].id] = i < translated.length ? translated[i] : '';
+        }
       }
       this.translationsRunning = false;
     };
     step();
+  }
+
+  /** 评论区主文案：默认译文，点"显示原文"后切回原文。 */
+  private commentBodyText(comment: WebComment): string {
+    const translated = this.commentTranslations[comment.id];
+    if (translated && !this.commentShowOriginal[comment.id]) {
+      return translated;
+    }
+    return comment.message;
+  }
+
+  private toggleCommentOriginal(id: string): void {
+    this.commentShowOriginal[id] = !(this.commentShowOriginal[id] === true);
+  }
+
+  /** 视频标题自动翻译：与评论共用引擎调度（LLM 优先，gtx 兜底）。 */
+  private scheduleTitleTranslation(): void {
+    const source = this.title.trim();
+    if (!source || this.titleTranslationBusy || source === this.titleTranslatedSource) {
+      return;
+    }
+    this.titleTranslationBusy = true;
+    this.titleTranslatedSource = source;
+    const target = googleLanguageOf(this.uiLocale);
+    translateCommentBatch([source], target).then((translated: string[]) => {
+      this.titleTranslationBusy = false;
+      const value = translated.length > 0 ? translated[0].trim() : '';
+      if (this.title.trim() === source && value && value !== source) {
+        this.titleTranslation = value;
+        this.titleShowOriginal = false;
+      }
+    }).catch(() => {
+      this.titleTranslationBusy = false;
+    });
+  }
+
+  /** 视频标题主文案：默认译文，点"显示原文"后切回原文。 */
+  private displayTitle(): string {
+    if (this.titleTranslation && !this.titleShowOriginal) {
+      return this.titleTranslation;
+    }
+    return this.title;
+  }
+
+  private toggleTitleOriginal(): void {
+    this.titleShowOriginal = !this.titleShowOriginal;
   }
 
   private openComments(): void {
@@ -657,6 +1165,7 @@ export struct WatchPage {
   }
 
   private async restoreComments(parent?: WebComment): Promise<void> {
+    this.allowDetails();
     this.stopComments();
     this.commentsBusy = true;
     this.commentsRetry = false;
@@ -996,9 +1505,19 @@ export struct WatchPage {
       this.playerError = tr('此视频链接无效', this.uiLocale);
       return;
     }
+    if (fragmentMode !== 'fixture' && !this.params?.localPath) {
+      this.prepareSubtitles(id);
+    }
     const context = this.getUIContext().getHostContext();
     if (!context) {
       return;
+    }
+    if (!this.standby && !this.detailsAllowed && this.detailsTimer < 0) {
+      // 详情页兜底：未起播（如关闭自动播放）也要能拿到标题/评论。
+      this.detailsTimer = setTimeout(() => {
+        this.detailsTimer = -1;
+        this.detailsAllowed = true;
+      }, 4000);
     }
     this.stopPlayerPolling();
     this.webRecoveryUntil = 0;
@@ -1040,7 +1559,7 @@ export struct WatchPage {
     this.closeRelay();
     const appOrigin = 'https://' + context.applicationInfo.name.toLowerCase();
     try {
-      this.controller.setAudioMuted(this.usesNativePlayback());
+      this.controller.setAudioMuted(this.usesNativePlayback() || this.standby);
       if (fragmentMode === 'fixture') {
         this.controller.loadUrl(FRAGMENT_FIXTURE);
       } else if (this.usesNativePlayback()) {
@@ -1056,12 +1575,13 @@ export struct WatchPage {
           (height > 0 ? '&qtubeHeight=' + height.toString() : '') +
           (quality ? '&qtubeQuality=' + quality : '')));
       } else {
-        this.controller.loadData(playerPage(id, this.origin, appOrigin, this.officialControls, start, autoplay,
+        this.controller.loadData(playerPage(id, this.origin, appOrigin, this.officialControls, start,
+          autoplay && !this.standby,
           this.captionsRequested, this.preferAvc, false, youtubeLocaleParams(),
           this.requestedQuality, start), 'text/html', 'UTF-8',
           appOrigin + '/watch-player', appOrigin + '/watch-player');
       }
-      this.pollPlayer(this.generation, 0, start, autoplay);
+      this.pollPlayer(this.generation, 0, start, autoplay && !this.standby);
     } catch (_) {
       if (this.usesNativePlayback()) {
         this.failNativePlayback();
@@ -1084,8 +1604,59 @@ export struct WatchPage {
     }
   }
 
+  /**
+   * 静默后台重试加载：普通视频最多 3 次（0.9s 递增退避）；直播最多 5 次（1.5s 递增退避）。
+   * 期间不提示用户，全部失败才显示错误。
+   */
+  private schedulePlayerRetry(start: number, autoplay: boolean, finalError: string): void {
+    if (this.playerRetryTimer >= 0) {
+      return;
+    }
+    const maxRetries = this.liveChat ? 5 : 3;
+    if (this.playerLoadRetries >= maxRetries) {
+      this.playerError = finalError;
+      return;
+    }
+    const wait = Math.min((this.liveChat ? 1500 : 900) * (this.playerLoadRetries + 1), 6000);
+    const retryDirect = this.usingDirectPlayer;
+    this.playerLoadRetries++;
+    hilog.warn(0x0, TAG, 'Player load failed; silent retry %{public}d/%{public}d in %{public}d ms',
+      this.playerLoadRetries, maxRetries, wait);
+    const generation = this.generation;
+    this.playerRetryTimer = setTimeout(() => {
+      this.playerRetryTimer = -1;
+      if (generation !== this.generation) {
+        return;
+      }
+      if (retryDirect) {
+        this.fallbackPlayer(start, autoplay);
+      } else {
+        this.openLink(this.params?.id || '', start, autoplay);
+      }
+    }, wait);
+  }
+
+  /** 详情/评论用的隐藏 watch 页让位于播放器：起播后（或 4 秒兜底/用户展开评论时）才加载。 */
+  private allowDetails(): void {
+    if (this.detailsTimer >= 0) {
+      clearTimeout(this.detailsTimer);
+      this.detailsTimer = -1;
+    }
+    this.detailsAllowed = true;
+  }
+
+  private manualPlayerRetry(): void {
+    this.playerLoadRetries = 0;
+    this.nativeLoadRetries = 0;
+    this.openLink(this.params?.id || '');
+  }
+
   private stopPlayerPolling(): void {
     this.generation++;
+    if (this.playerRetryTimer >= 0) {
+      clearTimeout(this.playerRetryTimer);
+      this.playerRetryTimer = -1;
+    }
     if (this.timer >= 0) {
       clearTimeout(this.timer);
       this.timer = -1;
@@ -1243,6 +1814,32 @@ export struct WatchPage {
 
   private failNativePlayback(): void {
     if (this.restorePreviousQuality()) {
+      return;
+    }
+    if (this.playerRetryTimer >= 0) {
+      return;
+    }
+    const id = this.params?.id || '';
+    if (id && !this.params?.localPath && this.nativeLoadRetries < 2) {
+      // 静默整链重载（1.2s/2.4s 退避），预算 2 次；全部失败才显示错误。
+      this.nativeLoadRetries++;
+      const wait = 1200 * this.nativeLoadRetries;
+      hilog.warn(0x0, TAG, 'Native load failed; silent reload %{public}d/2 in %{public}d ms',
+        this.nativeLoadRetries, wait);
+      this.stopPlayerPolling();
+      this.closeRelay();
+      this.backgroundPlayback?.update(false, this.title);
+      const start = this.playbackTime > 0.2 ? this.playbackTime : this.requestedStart;
+      const autoplay = this.requestedAutoplay;
+      const generation = this.generation;
+      this.playerRetryTimer = setTimeout(() => {
+        this.playerRetryTimer = -1;
+        if (generation !== this.generation) {
+          return;
+        }
+        this.retriedNativePlayback = false;
+        this.openLink(id, start, autoplay);
+      }, wait);
       return;
     }
     this.stopPlayerPolling();
@@ -1520,10 +2117,103 @@ export struct WatchPage {
     return true;
   }
 
+  /**
+   * 直播自适应画质：仅原生转码播放生效。持续 ≥4s 的缓冲记一次事件，
+   * 90s 内 ≥2 次自动降一档（至少间隔 45s）；稳定 3 分钟自动升一档，升到顶则恢复"自动"。
+   * 用户手动选清晰度后本次会话内不再自动调整。
+   */
+  private trackLiveAdaptive(): void {
+    const now = Date.now();
+    if (!this.liveChat || this.params?.localPath || !this.playbackStarted || this.isPaused ||
+      this.playerError || this.standby || this.minimized || this.dragging ||
+      !this.usesNativePlayback() ||
+      (this.activeQualityPreference() !== 'auto' && !this.liveQualityAdjusted)) {
+      this.liveBufferSince = 0;
+      return;
+    }
+    if (this.isWaitingToPlay) {
+      if (this.liveBufferSince === 0) {
+        this.liveBufferSince = now;
+      } else if (now - this.liveBufferSince >= 4000) {
+        this.liveBufferSince = 0;
+        this.liveBufferEpisodes.push(now);
+      }
+    } else {
+      this.liveBufferSince = 0;
+    }
+    this.liveBufferEpisodes = this.liveBufferEpisodes.filter((at: number): boolean => now - at < 90000);
+    if (this.liveBufferEpisodes.length >= 2 && now - this.liveQualityAt > 45000) {
+      this.adjustLiveQuality(-1);
+    } else if (this.liveQualityAdjusted && this.liveBufferEpisodes.length === 0 &&
+      now - this.liveQualityAt > 180000) {
+      this.adjustLiveQuality(1);
+    }
+  }
+
+  /** 按当前渲染高度在可选清晰度中降/升一档；升到顶时恢复"自动"。 */
+  private adjustLiveQuality(direction: number): void {
+    if (!this.params?.id || this.supportedQualities.length === 0 || this.nativeVideoHeight <= 0) {
+      return;
+    }
+    const height = this.nativeVideoHeight;
+    let target: SettingChoice | undefined = undefined;
+    if (direction < 0) {
+      for (const option of this.supportedQualities) {
+        const level = Number.parseInt(option.label) || 0;
+        if (level > 0 && level < height) {
+          target = option;
+          break;
+        }
+      }
+    } else {
+      for (let i = this.supportedQualities.length - 1; i >= 0; i--) {
+        const level = Number.parseInt(this.supportedQualities[i].label) || 0;
+        if (level > height) {
+          target = this.supportedQualities[i];
+          break;
+        }
+      }
+      if (!target) {
+        // 已是最高档且网络稳定：恢复自动画质。
+        this.liveQualityAt = Date.now();
+        this.liveBufferEpisodes = [];
+        this.liveBufferSince = 0;
+        this.liveQualityAdjusted = false;
+        this.requestedQuality = 'auto';
+        this.retriedNativePlayback = false;
+        this.nativeLoadRetries = 0;
+        hilog.info(0x0, TAG, 'Live adaptive: stable at top level, restoring auto quality');
+        this.openLink(this.params.id, this.playbackTime, this.nativeControl?.shouldPlay() ?? !this.isPaused);
+        this.showPipMessage(tr('网络已恢复，已切回自动画质', this.uiLocale));
+        return;
+      }
+    }
+    if (!target) {
+      return;
+    }
+    const label = target.label;
+    this.liveQualityAt = Date.now();
+    this.liveBufferEpisodes = [];
+    this.liveBufferSince = 0;
+    this.liveQualityAdjusted = true;
+    this.requestedQuality = target.value;
+    this.retriedNativePlayback = false;
+    this.nativeLoadRetries = 0;
+    if (direction < 0) {
+      hilog.warn(0x0, TAG, 'Live adaptive: network slow, downgrading to %{public}s', target.value);
+      this.showPipMessage(tr('网络较慢，已自动切换至', this.uiLocale) + ' ' + label);
+    } else {
+      hilog.info(0x0, TAG, 'Live adaptive: network recovered, upgrading to %{public}s', target.value);
+      this.showPipMessage(tr('网络已恢复，已自动提升至', this.uiLocale) + ' ' + label);
+    }
+    this.openLink(this.params.id, this.playbackTime, this.nativeControl?.shouldPlay() ?? !this.isPaused);
+  }
+
   private async pollPlayer(generation: number, attempt: number, start: number, autoplay: boolean): Promise<void> {
     if (generation !== this.generation) {
       return;
     }
+    this.trackLiveAdaptive();
     try {
       await this.restoreAudioRelayVideo(generation);
       if (generation !== this.generation) {
@@ -1542,7 +2232,7 @@ export struct WatchPage {
         this.tryFragmentPlayback(generation);
       }
       if (!this.usesNativePlayback() && this.preferAvc && !this.usingFragments && (sample?.error === 5 ||
-        (autoplay && attempt >= 26 && sample?.state === 3 && sample.seconds === 0))) {
+        (autoplay && attempt >= 20 && sample?.state === 3 && sample.seconds === 0))) {
         hilog.info(0x0, TAG, 'AVC startup unavailable; using default codecs');
         this.preferAvc = false;
         this.openLink(this.params?.id || '', start, autoplay);
@@ -1569,6 +2259,7 @@ export struct WatchPage {
             return;
           }
           this.playerReady = true;
+          this.initialLoadDone = true;
           if (native instanceof MpvControlPlayer) {
             this.nativeVideoHeight = native.videoHeight();
             const aspect = native.videoAspect();
@@ -1589,6 +2280,11 @@ export struct WatchPage {
           }
           this.isPaused = paused;
           this.isWaitingToPlay = !this.nativeVisible && !paused;
+          if (this.nativeVisible) {
+            this.playerLoadRetries = 0;
+            this.nativeLoadRetries = 0;
+            this.allowDetails();
+          }
           this.playbackStarted = this.playbackStarted || this.nativeVisible;
           this.playbackTime = this.nativeVisible ? native.currentTime() : this.requestedStart;
           this.backgroundPlayback?.reportTimeline(this.playbackTime, this.duration, this.rate);
@@ -1613,7 +2309,13 @@ export struct WatchPage {
       }
       if (sample && sample.error) {
         this.backgroundPlayback?.update(false, this.title);
-        this.playerError = tr('YouTube 暂时无法播放此视频，可在 YouTube 打开。', this.uiLocale);
+        if (sample.error === 5) {
+          // 5 = HTML5 播放器瞬时错误，静默重试即可。
+          this.schedulePlayerRetry(this.playbackTime, this.requestedAutoplay,
+            tr('YouTube 暂时无法播放此视频，可在 YouTube 打开。', this.uiLocale));
+        } else {
+          this.playerError = tr('YouTube 暂时无法播放此视频，可在 YouTube 打开。', this.uiLocale);
+        }
         return;
       }
       if (sample) {
@@ -1630,6 +2332,10 @@ export struct WatchPage {
         sample.seconds = native.currentTime();
       }
       if (sample?.ready) {
+        if (this.pendingUnmute && !this.standby) {
+          this.pendingUnmute = false;
+          this.controller.runJavaScript('window.videoLinkPlayer?.setPlaying(true)').catch(() => {});
+        }
         if (this.webRecoveryUntil) {
           if (sample.state === 1 || Date.now() >= this.webRecoveryUntil) {
             if (sample.state === 1) {
@@ -1643,11 +2349,19 @@ export struct WatchPage {
         this.backgroundPlayback?.reportTimeline(sample.seconds, sample.duration, sample.rate);
         if (sample.state === 1 && sample.seconds > 0) {
           this.playbackStarted = true;
+          this.playerLoadRetries = 0;
+          this.nativeLoadRetries = 0;
+          this.allowDetails();
+          if (!this.readyReported && !this.standby) {
+            this.readyReported = true;
+            this.onPlaybackReady(this.initialVideo.id);
+          }
         }
         if (sample.state === 0 && this.playNextRecommendation()) {
           return;
         }
         this.playerReady = true;
+        this.initialLoadDone = true;
         this.isPlaying = sample.state === 1 || sample.state === 3;
         const keepingAudioTask = this.restartingAudioForSeek || (this.relay && (this.usingFragments ||
           (mode === 'audio' && AppStorage.get<boolean>('qtubeInBackground') === true &&
@@ -1678,7 +2392,7 @@ export struct WatchPage {
       // The document can be between navigations.
     }
     if (generation === this.generation) {
-      if (!this.playerReady && attempt >= 20) {
+      if (!this.playerReady && attempt >= 14) {
         this.fallbackPlayer(start, autoplay);
       } else {
         this.timer = setTimeout(() => this.pollPlayer(generation, attempt + 1, start, autoplay), 500);
@@ -2154,7 +2868,7 @@ export struct WatchPage {
               .textShadow({ radius: 5, color: BACKGROUND, offsetY: 1 })
           }.onClick(() => this.openChannel())
         }
-        Text(this.title).fontSize(14).fontColor(SURFACE).maxLines(2)
+        Text(this.displayTitle()).fontSize(14).fontColor(SURFACE).maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .textShadow({ radius: 6, color: BACKGROUND, offsetY: 1 })
       }.alignItems(HorizontalAlign.Start).layoutWeight(1).padding({ right: 12, bottom: 4 })
@@ -2234,8 +2948,9 @@ export struct WatchPage {
           })
           .onErrorReceive(event => {
             if (event?.request.isMainFrame()) {
-              this.playerError = tr('无法连接 YouTube，请检查网络后重试', this.uiLocale);
               hilog.warn(0x0, TAG, 'Main-frame load error %{public}d', event.error.getErrorCode());
+              this.schedulePlayerRetry(this.requestedStart, this.requestedAutoplay,
+                tr('无法连接 YouTube，请检查网络后重试', this.uiLocale));
             }
           })
           .onFullScreenEnter(event => {
@@ -2276,6 +2991,18 @@ export struct WatchPage {
               }
             }))
         }
+        if (!this.initialVideo.shorts && !this.params?.localPath && !this.initialLoadDone &&
+          !this.usingDirectPlayer && !this.playerError) {
+          // 首次加载期间用封面图垫底，避免黑屏等待。
+          Image('https://i.ytimg.com/vi/' + this.initialVideo.id + '/hqdefault.jpg')
+            .width('100%').height('100%').objectFit(ImageFit.Cover)
+            .zIndex(2).hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
+        }
+        if (!this.params?.localPath && !this.usesNativePlayback() && !this.initialLoadDone &&
+          !this.usingDirectPlayer && !this.playerError && !this.minimized && !this.standby) {
+          LoadingProgress().width(36).height(36).color(SURFACE).zIndex(3)
+            .accessibilityText(tr('正在缓冲视频', this.uiLocale))
+        }
         if (this.usesNativePlayback() && !this.nativeVisible && !this.playerError && !this.isPaused && !this.minimized &&
           !this.standby) {
           LoadingProgress().width(36).height(36).color(SURFACE).zIndex(3)
@@ -2284,7 +3011,7 @@ export struct WatchPage {
         if (this.playerError && (this.initialVideo.shorts || this.params?.localPath)) {
           Column({ space: 8 }) {
             Text(this.playerError).fontSize(14).fontColor(SURFACE).textAlign(TextAlign.Center)
-            Button(tr('重试', this.uiLocale)).onClick(() => this.openLink(this.params?.id || ''))
+            Button(tr('重试', this.uiLocale)).onClick(() => this.manualPlayerRetry())
           }.padding(16).zIndex(2)
         }
         if (this.showsPauseCover()) {
@@ -2330,6 +3057,49 @@ export struct WatchPage {
         }.height(36).width('94%').constraintSize({ maxWidth: 540 }).margin({ bottom: this.fullscreen ? 20 : 1 })
           .transition(TransitionEffect.OPACITY).zIndex(3)
           .onTouch(() => this.showVideoControls())
+      }
+      if (this.liveChat && this.liveOverlayOn && !this.initialVideo.shorts && !this.minimized &&
+        !this.standby && !this.systemPip && this.liveMessages.length > 0) {
+        Row() {
+          Column({ space: 4 }) {
+            ForEach(this.liveOverlayMessages(), (message: LiveChatMessage) => {
+              Row({ space: 5 }) {
+                if (message.time) {
+                  Text(message.time).fontSize(10).fontColor('#99FFFFFF')
+                }
+                Text(this.liveAuthorPrefix(message) + message.message)
+                  .fontSize(12).fontColor(SURFACE).maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .constraintSize({ maxWidth: '70%' })
+              }
+              .padding({ left: 9, right: 9, top: 3, bottom: 3 })
+              .backgroundColor('#59000000').borderRadius(11)
+              .constraintSize({ maxWidth: '78%' })
+            }, (message: LiveChatMessage) => message.id)
+          }.alignItems(HorizontalAlign.Start)
+        }.width('100%').justifyContent(FlexAlign.Start)
+          .padding({ left: 10, right: 10 })
+          .margin({ bottom: (this.videoControlsVisible ? 48 : 12) + (this.fullscreen ? 4 : 0) })
+          .hitTestBehavior(HitTestMode.None).zIndex(2)
+      }
+      if (this.subtitleText && this.subtitlesEnabled && !this.minimized) {
+        Text(this.subtitleText)
+          .fontSize(this.fullscreen ? 20 : 16)
+          .fontColor(SURFACE)
+          .textAlign(TextAlign.Center)
+          .lineHeight(this.fullscreen ? 28 : 22)
+          .padding({ left: 10, right: 10, top: 3, bottom: 3 })
+          .backgroundColor('#96000000')
+          .borderRadius(6)
+          .textShadow({ radius: 2, color: '#CC000000', offsetY: 1 })
+          .constraintSize({ maxWidth: '88%' })
+          .margin({
+            bottom: (this.videoControlsVisible && !this.officialControls && !this.usingDirectPlayer ? 44 : 14) +
+              (this.fullscreen ? 6 : 0)
+          })
+          .zIndex(2)
+          .hitTestBehavior(HitTestMode.None)
+          .accessibilityText(this.subtitleText)
       }
     }.width('100%').layoutWeight(this.fullscreen || this.minimized || this.initialVideo.shorts ? 1 : 0)
       .aspectRatio(this.fullscreen || this.minimized || this.initialVideo.shorts ? undefined : this.videoAspect)
@@ -2388,11 +3158,647 @@ export struct WatchPage {
     }.width(155).padding(12)
   }
 
+  /** 自动准备字幕：有本应用语言的源字幕轨则用源轨，否则 tlang 自动翻译。 */
+  private prepareSubtitles(id: string): void {
+    if (!id || (id === this.subtitleVideoId &&
+      (this.subtitleBusy || this.subtitleCues.length > 0 || this.subtitleTracks.length > 0))) {
+      return;
+    }
+    const seq = ++this.subtitleSeq;
+    this.subtitleVideoId = id;
+    this.subtitlePotRetry = 0;
+    this.subtitleTracks = [];
+    this.subtitleCues = [];
+    this.subtitleText = '';
+    this.subtitleTrackLabel = '';
+    this.subtitleFailed = false;
+    this.activeSubtitleTrack = undefined;
+    this.stopSubtitleTimer();
+    if (!this.subtitlesEnabled) {
+      return;
+    }
+    this.subtitleBusy = true;
+    hilog.info(0x0, TAG, 'prepareSubtitles for %{public}s', id);
+    const cookie = this.youtubeCookie();
+    const webViewPost = (url: string, jsonBody: string): Promise<string> => this.postViaMainWebView(url, jsonBody);
+    fetchSubtitleTracks(id, cookie, webViewPost).then((tracks: SubtitleTrack[]) => {
+      if (seq !== this.subtitleSeq) {
+        return;
+      }
+      this.subtitleTracks = tracks;
+      // 预热：装捕获 hook + 加载 captions 模块，尽早启动播放器内部 pot 铸造（约 17s）。
+      this.warmPlayerCaptions();
+      const track = pickSubtitleTrack(tracks, this.uiLocale);
+      if (!track) {
+        this.subtitleBusy = false;
+        this.subtitleFailed = tracks.length === 0;
+        if (tracks.length === 0) {
+          hilog.warn(0x0, TAG, 'No subtitle tracks for %{public}s', id);
+        }
+        return;
+      }
+      this.loadSubtitleTrack(track, seq);
+    }).catch((error: BusinessError) => {
+      if (seq !== this.subtitleSeq) {
+        return;
+      }
+      hilog.warn(0x0, TAG, 'Subtitle prepare failed: %{public}s', error.message ?? `${error.code}`);
+      this.subtitleBusy = false;
+      this.subtitleFailed = true;
+    });
+  }
+
+  /** 复用内嵌 WebView 的 YouTube 会话 cookie（含 visitor 标识），绕过纯 HTTP 客户端的 bot 检查。 */
+  private youtubeCookie(): string {
+    try {
+      const raw = webview.WebCookieManager.fetchCookieSync('https://www.youtube.com/');
+      return buildYoutubeCookie(typeof raw === 'string' ? raw : '');
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.warn(0x0, TAG, 'Fetch youtube cookie failed: %{public}s', err.message ?? `${err.code}`);
+      return buildYoutubeCookie('');
+    }
+  }
+
+  /** 主播放器 WebView 当前是否在 youtube.com 同源上下文（可用同源 fetch 拉 timedtext）。 */
+  private canFetchViaMainWebView(): boolean {
+    try {
+      return this.controller.getUrl().startsWith(EMBED_ORIGIN + '/');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /**
+   * 在主播放器 WebView 的 youtube.com 页面上下文里同源 fetch（完整浏览器会话，绕过 429 限流）。
+   * runJavaScript 不会等待 Promise：先发起 fetch 把结果写入 window 变量，再轮询读取。
+   */
+  private async fetchViaMainWebView(url: string): Promise<string> {
+    const token = 'qtubeCueFetchResult';
+    const kick = `(window.${token}='',fetch(${JSON.stringify(url)},{credentials:'include'})`
+      + `.then(r=>r.text().then(t=>{window.${token}=r.ok?t:'QTUBE_HTTP_'+r.status;}))`
+      + `.catch(e=>{window.${token}='QTUBE_ERR_'+(e&&e.message?e.message:e);}),'kicked')`;
+    await this.controller.runJavaScript(kick);
+    return await this.pollWebViewWindowVar(token, 60);
+  }
+
+  /** 轮询读取 WebView window 变量（runJavaScriptExt 返回 JSON 编码字符串）。 */
+  private async pollWebViewWindowVar(token: string, iterations: number): Promise<string> {
+    for (let i = 0; i < iterations; i++) {
+      await new Promise<void>(resolve => { setTimeout(resolve, 200); });
+      const result = await this.controller.runJavaScriptExt(`window.${token}`);
+      if (result.getType() !== webview.JsMessageType.STRING) {
+        continue;
+      }
+      let text = result.getString();
+      if (text.startsWith('"')) {
+        text = JSON.parse(text) as string;
+      }
+      if (text) {
+        if (text.startsWith('QTUBE_HTTP_')) {
+          throw new Error('http ' + text.substring('QTUBE_HTTP_'.length));
+        }
+        if (text.startsWith('QTUBE_ERR_')) {
+          throw new Error(text.substring('QTUBE_ERR_'.length));
+        }
+        return text;
+      }
+    }
+    throw new Error('webview fetch timeout');
+  }
+
+  /**
+   * 在主播放器 WebView 的 youtube.com 页面上下文里同源 POST JSON（真实 Chromium
+   * 网络栈 + 完整浏览器会话，绕过应用 HTTP 栈对 innertube 的 bot 检查）。
+   * 页面可能正在导航：失败时等待后重试。
+   */
+  private async postViaMainWebView(url: string, jsonBody: string): Promise<string> {
+    const token = 'qtubePostResult';
+    const kick = `(window.${token}='',fetch(${JSON.stringify(url)}`
+      + `,{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},`
+      + `body:${JSON.stringify(jsonBody)}})`
+      + `.then(r=>r.text().then(t=>{window.${token}=r.ok?t:'QTUBE_HTTP_'+r.status;}))`
+      + `.catch(e=>{window.${token}='QTUBE_ERR_'+(e&&e.message?e.message:e);}),'kicked')`;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (!this.canFetchViaMainWebView()) {
+        await new Promise<void>(resolve => { setTimeout(resolve, 400); });
+        continue;
+      }
+      try {
+        await this.controller.runJavaScript(kick);
+        return await this.pollWebViewWindowVar(token, 20);
+      } catch (_) {
+        await new Promise<void>(resolve => { setTimeout(resolve, 400); });
+      }
+    }
+    throw new Error('webview post unavailable');
+  }
+
+  /** 预热：装捕获 hook + 预加载 captions 模块并立即关闭渲染
+   * （模块默认请求提前启动 pot 铸造约 17s；track={} 不渲染，避免露出默认语言字幕）。 */
+  private warmPlayerCaptions(): void {
+    if (!this.subtitlesEnabled || !this.canFetchViaMainWebView()) {
+      return;
+    }
+    this.installTimedTextHook().catch(() => {});
+    const js = `(function(){try{var p=document.getElementById('movie_player');if(!p)return;`
+      + `p.loadModule('captions');`
+      + `p.setOption('captions','track',{});}catch(e){}})()`;
+    this.controller.runJavaScript(js).catch(() => {});
+  }
+
+  /** 隐藏内嵌播放器自带的字幕渲染：应用自行叠加字幕，避免双字幕/其他语言字幕露出。 */
+  private hidePlayerCaptions(): void {
+    if (!this.canFetchViaMainWebView()) {
+      return;
+    }
+    const js = `(function(){try{var p=document.getElementById('movie_player');`
+      + `if(p&&p.unloadModule){p.unloadModule('captions');}}catch(e){}})()`;
+    this.controller.runJavaScript(js).catch(() => {});
+  }
+
+  /** 捕获到 pot URL 后立即关闭播放器字幕显示（保留模块）：拉取+客户端翻译窗口期内
+   * 不露出原声外语字幕（LLM 翻译约 20-30s，播放器渲染会先显示未翻译原文）。 */
+  private mutePlayerCaptionRender(): void {
+    if (!this.canFetchViaMainWebView()) {
+      return;
+    }
+    const js = `(function(){try{var p=document.getElementById('movie_player');if(!p)return;`
+      + `p.setOption('captions','track',{});}catch(e){}})()`;
+    this.controller.runJavaScript(js).catch(() => {});
+  }
+
+  /** 安装 timedtext 捕获 hook：记录播放器自身 /api/timedtext 请求（幂等，页面导航后重装）。 */
+  private async installTimedTextHook(): Promise<void> {
+    const hook = `(function(){if(window.__qtubeCapInstalled)return 'already';window.__qtubeCapInstalled=true;`
+      + `window.__qtubeCap=[];`
+      + `var of=window.fetch;if(of){window.fetch=function(a,b){var s='';var h={};`
+      + `try{s=(typeof a==='string')?a:((a&&a.url)||'');}catch(e){}`
+      + `try{if(b&&b.headers){if(b.headers.forEach){b.headers.forEach(function(v,k){h[k]=v;});}else{h=b.headers;}}}catch(e){}`
+      + `try{if(s.indexOf('/api/timedtext')>=0){var rec={u:s,h:h};window.__qtubeCap.push(rec);`
+      + `var pr=of.apply(this,arguments);`
+      + `pr.then(function(r){try{rec.s=r.status;}catch(e){}},function(){try{rec.s=-1;}catch(e){}});`
+      + `return pr;}}catch(e){}`
+      + `return of.apply(this,arguments);};}`
+      + `var oo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){`
+      + `try{var s=String(u||'');if(s.indexOf('/api/timedtext')>=0){this.__qtubeU=s;this.__qtubeH={};}}catch(e){}`
+      + `return oo.apply(this,arguments);};`
+      + `var osr=XMLHttpRequest.prototype.setRequestHeader;XMLHttpRequest.prototype.setRequestHeader=function(k,v){`
+      + `try{if(this.__qtubeU){this.__qtubeH[String(k)]=String(v);}}catch(e){}`
+      + `return osr.apply(this,arguments);};`
+      + `var osd=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.send=function(){`
+      + `try{var x=this;if(x.__qtubeU){var rec={u:x.__qtubeU,h:x.__qtubeH};window.__qtubeCap.push(rec);`
+      + `x.addEventListener('load',function(){try{rec.s=x.status;}catch(e){}});}}catch(e){}`
+      + `return osd.apply(this,arguments);};return 'installed';})()`;
+    const r = await this.controller.runJavaScript(hook);
+    hilog.info(0x0, TAG, 'Timedtext hook: %{public}s', this.decodeJsResult(r));
+  }
+
+  /** 让内嵌播放器加载目标字幕轨（setOption 精确控制源语言/ASR/翻译目标）。 */
+  private async steerPlayerCaptions(track: SubtitleTrack, seq: number): Promise<void> {
+    const lm = track.url.match(/[?&]lang=([^&]+)/);
+    const lang = lm ? lm[1] : track.languageCode;
+    const kind = track.kind === 'asr' ? 'asr' : '';
+    // 自动翻译轨：translationLanguage=应用目标语言；原声轨：重置为轨道自身语言，避免残留 tlang。
+    const tlang = track.autoTranslated ? track.languageCode : lang;
+    // 翻译轨必须把 translationLanguage 放进 track 对象内（API 要求），否则播放器不发起翻译请求。
+    const kindPart = kind.length > 0 ? ",kind:'asr'" : '';
+    const trackObj = track.autoTranslated
+      ? `{languageCode:'${lang}'${kindPart},translationLanguage:'${tlang}'}`
+      : `{languageCode:'${lang}'${kindPart}}`;
+    const js = `(function(){var p=document.getElementById('movie_player');if(!p)return 'no-player';`
+      + `try{p.loadModule('captions');}catch(e){}`
+      + `try{p.setOption('captions','translationLanguage',{languageCode:'${tlang}'});}catch(e){return 'tlerr:'+e.message;}`
+      + `try{p.setOption('captions','track',${trackObj});return 'ok';}catch(e){return 'trerr:'+e.message;}})()`;
+    for (let attempt = 0; attempt < 15; attempt++) {
+      if (seq !== this.subtitleSeq) {
+        throw new Error('stale');
+      }
+      const r = await this.controller.runJavaScript(js);
+      const res = this.decodeJsResult(r);
+      if (res === 'ok') {
+        hilog.info(0x0, TAG, 'Steer captions: lang=%{public}s kind=%{public}s tlang=%{public}s',
+          lang, kind, tlang);
+        return;
+      }
+      hilog.warn(0x0, TAG, 'Steer captions attempt %{public}d: %{public}s', attempt, res);
+      await new Promise<void>(resolve => { setTimeout(resolve, 1000); });
+    }
+    throw new Error('steer captions failed');
+  }
+
+  /** 等待 hook 捕获到与目标轨道匹配（v/lang/kind）且带 pot 的 timedtext URL。
+   * 自动翻译轨忽略 tlang：播放器翻译请求 429 后的 pot 重试会丢弃 tlang 回退原声。 */
+  private async waitForPottedCaptionUrl(track: SubtitleTrack, seq: number, iterations: number): Promise<string> {
+    const lm = track.url.match(/[?&]lang=([^&]+)/);
+    const lang = lm ? lm[1] : track.languageCode;
+    const kind = track.kind === 'asr' ? 'asr' : '';
+    const vm = track.url.match(/[?&]v=([^&]+)/);
+    const vid = vm ? vm[1] : '';
+    const js = `(function(){var a=window.__qtubeCap||[];for(var i=a.length-1;i>=0;i--){var u=a[i].u;`
+      + `if(u.indexOf('pot=')<0)continue;`
+      + (vid.length > 0 ? `var vi=/[?&]v=([^&]*)/.exec(u);if(!vi||vi[1]!=='${vid}')continue;` : ``)
+      + `var l=/[?&]lang=([^&]*)/.exec(u);if(!l||l[1]!=='${lang}')continue;`
+      + (track.autoTranslated
+        ? ``
+        : `var t=/[?&]tlang=([^&]*)/.exec(u);if(t&&t[1]!=='${lang}')continue;`)
+      + (kind.length > 0 ? `if(u.indexOf('kind=${kind}')<0)continue;` : `if(/[?&]kind=/.test(u))continue;`)
+      + `return u;}return '';})()`;
+    for (let i = 0; i < iterations; i++) {
+      if (seq !== this.subtitleSeq) {
+        throw new Error('stale');
+      }
+      await new Promise<void>(resolve => { setTimeout(resolve, 1000); });
+      const r = await this.controller.runJavaScriptExt(js);
+      if (r.getType() === webview.JsMessageType.STRING) {
+        const url = this.decodeJsResult(r.getString());
+        if (url.length > 0) {
+          return url;
+        }
+      }
+    }
+    throw new Error('potted url not captured');
+  }
+
+  /**
+   * 播放器 pot 路径：直连 timedtext 429 后的兜底。让内嵌播放器自己请求目标字幕轨
+   * （其内部 BotGuard 生成 pot，绕过出口 IP 风控），hook 捕获带 pot 的 URL 后
+   * 同源复拉 json3。首次 pot 铸造约需 17s。
+   */
+  private async fetchCuesViaPlayerPot(track: SubtitleTrack, seq: number): Promise<SubtitleCue[]> {
+    if (!this.canFetchViaMainWebView()) {
+      throw new Error('webview not on youtube origin');
+    }
+    await this.installTimedTextHook();
+    await this.steerPlayerCaptions(track, seq);
+    // 快路径：xorb 编排请求（播放器自身字幕管线，必带 pot，steer 后数秒内出现）。
+    // steer 的 lang 匹配 timedtext 在部分播放器状态下永不带 pot（429 后不重试），
+    // xorb 是此场景下唯一可靠的带 pot 数据源。
+    let body = '';
+    const xorbUrl = await this.waitForXorbUrl(track, seq, 8);
+    if (xorbUrl.length > 0) {
+      try {
+        hilog.info(0x0, TAG, 'Xorb fetch: %{public}s', xorbUrl.slice(0, 600));
+        const xb = await this.fetchViaMainWebView(xorbUrl);
+        const xc = parseJson3Subtitles(xb);
+        hilog.info(0x0, TAG, 'Xorb resp len=%{public}d cues=%{public}d head=%{public}s',
+          xb.length, xc.length, xb.slice(0, 200));
+        if (xc.length > 0) {
+          body = xb;
+        }
+      } catch (error) {
+        const err = error as BusinessError;
+        hilog.warn(0x0, TAG, 'Xorb fetch failed: %{public}s', err.message ?? `${err.code}`);
+      }
+    }
+    if (body.length === 0) {
+      // 慢路径：等待 steer 的 lang 匹配 potted URL（setOption 可能被静默忽略，
+      // 未捕获则重新 steer，最多 2 轮）。
+      let potUrl = '';
+      for (let round = 0; round < 2 && potUrl.length === 0; round++) {
+        if (round > 0) {
+          await this.steerPlayerCaptions(track, seq);
+        }
+        // 首轮覆盖 pot 铸造窗口（首次请求 429 → BotGuard 铸 pot → 带 pot 重试，约 17-24s）。
+        const iters = round === 0 ? 24 : 20;
+        try {
+          potUrl = await this.waitForPottedCaptionUrl(track, seq, iters);
+        } catch (error) {
+          const err = error as BusinessError;
+          if (err.message === 'stale') {
+            throw new Error('stale');
+          }
+          hilog.warn(0x0, TAG, 'Pot capture round %{public}d timeout, re-steer', round);
+        }
+      }
+      if (potUrl.length === 0) {
+        throw new Error('potted url not captured');
+      }
+      // 捕获成功：立即关闭播放器渲染，拉取+翻译窗口期内不显示原声外语字幕。
+      this.mutePlayerCaptionRender();
+      let baseJson3Url = potUrl.replace(/([?&])fmt=[^&]*/g, '$1').replace(/&&+/g, '&')
+        .replace(/\?&/, '?').replace(/&$/, '').replace(/\?$/, '') + '&fmt=json3';
+      if (track.autoTranslated) {
+        // tlang 服务端翻译被 429 风控（含播放器自身），拉原声 cues 后走客户端 gtx 翻译。
+        baseJson3Url = baseJson3Url.replace(/([?&])tlang=[^&]*/g, '$1').replace(/&&+/g, '&')
+          .replace(/\?&/, '?').replace(/&$/, '').replace(/\?$/, '');
+      }
+      hilog.info(0x0, TAG, 'Pot fetch: %{public}s', baseJson3Url.slice(0, 900));
+      body = await this.fetchViaMainWebView(baseJson3Url);
+    } else {
+      this.mutePlayerCaptionRender();
+    }
+    let cues = parseJson3Subtitles(body);
+    if (cues.length === 0) {
+      // 慢路径抓到的 URL 可能返回空轨（如 80 字节占位）：播放器已预热，再试一次 xorb。
+      const retryXorb = await this.waitForXorbUrl(track, seq, 10);
+      if (retryXorb.length > 0) {
+        try {
+          const xb = await this.fetchViaMainWebView(retryXorb);
+          const xc = parseJson3Subtitles(xb);
+          hilog.info(0x0, TAG, 'Xorb resp(2) len=%{public}d cues=%{public}d', xb.length, xc.length);
+          if (xc.length > 0) {
+            body = xb;
+            cues = xc;
+            this.mutePlayerCaptionRender();
+          }
+        } catch (error) {
+          const err = error as BusinessError;
+          hilog.warn(0x0, TAG, 'Xorb fetch(2) failed: %{public}s', err.message ?? `${err.code}`);
+        }
+      }
+    }
+    if (track.autoTranslated && cues.length > 0) {
+      // 分批渐进应用：首批（约覆盖开头 90s）翻译完即显示，不必等全部批次。
+      cues = await translateSubtitleCues(cues, track.languageCode, (partial: SubtitleCue[]) => {
+        if (seq === this.subtitleSeq && partial.length > 0) {
+          this.applyPartialCues(track, partial);
+        }
+      });
+    }
+    // 空结果不入缓存（避免投毒：后续加载命中空缓存导致字幕永远空白）。
+    if (cues.length > 0) {
+      putSubtitleCache(this.params?.id ?? '', track, cues);
+    }
+    hilog.info(0x0, TAG, 'Potted json3 len=%{public}d cues=%{public}d for %{public}s',
+      body.length, cues.length, track.languageCode);
+    return cues;
+  }
+
+  /** 等待 hook 捕获 xorb 编排请求（pot 必带，无 lang 参数，返回当前视频默认 ASR）。 */
+  private async waitForXorbUrl(track: SubtitleTrack, seq: number, iterations: number): Promise<string> {
+    const vm = track.url.match(/[?&]v=([^&]+)/);
+    const vid = vm ? vm[1] : '';
+    const js = `(function(){var a=window.__qtubeCap||[];for(var i=a.length-1;i>=0;i--){var u=a[i].u;`
+      + `if(u.indexOf('pot=')<0)continue;`
+      + `if(u.indexOf('xorb=')<0)continue;`
+      + (vid.length > 0 ? `if(/[?&]v=/.test(u)){var vi=/[?&]v=([^&]*)/.exec(u);if(!vi||vi[1]!=='${vid}')continue;}` : ``)
+      + `return u;}return '';})()`;
+    for (let i = 0; i < iterations; i++) {
+      if (seq !== this.subtitleSeq) {
+        throw new Error('stale');
+      }
+      await new Promise<void>(resolve => { setTimeout(resolve, 1000); });
+      const r = await this.controller.runJavaScriptExt(js);
+      if (r.getType() === webview.JsMessageType.STRING) {
+        const url = this.decodeJsResult(r.getString());
+        if (url.length > 0) {
+          return url;
+        }
+      }
+    }
+    return '';
+  }
+
+  /** 渐进应用：已翻译完成的 cues 先上屏，后续批次在最终 apply 时整体替换。 */
+  private applyPartialCues(track: SubtitleTrack, cues: SubtitleCue[]): void {
+    this.subtitleBusy = false;
+    this.subtitleCues = cues;
+    this.subtitleTrackLabel = subtitleTrackLabel(track);
+    this.startSubtitleTimer();
+    this.hidePlayerCaptions();
+  }
+
+  /** runJavaScript/runJavaScriptExt 返回值统一 JSON 解码。 */
+  private decodeJsResult(raw: string): string {
+    if (raw.length > 0 && raw.startsWith('"')) {
+      try {
+        return JSON.parse(raw) as string;
+      } catch (_) {
+        return raw;
+      }
+    }
+    return raw;
+  }
+
+  private loadSubtitleTrack(track: SubtitleTrack, seq: number, allowFallback: boolean = true): void {
+    this.subtitleBusy = true;
+    this.subtitleCues = [];
+    this.subtitleText = '';
+    this.activeSubtitleTrack = track;
+    const cached = getSubtitleCache(this.params?.id ?? '', track);
+    if (cached) {
+      hilog.info(0x0, TAG, 'Subtitle cache hit for %{public}s (%{public}d cues)', track.languageCode, cached.length);
+      this.applySubtitleCues(track, cached);
+      return;
+    }
+    const webViewFetch = this.canFetchViaMainWebView() ?
+      (url: string): Promise<string> => this.fetchViaMainWebView(url) : undefined;
+    fetchTrackCues(track, this.youtubeCookie(), webViewFetch).then((cues: SubtitleCue[]) => {
+      if (seq !== this.subtitleSeq) {
+        return;
+      }
+      if (cues.length > 0) {
+        putSubtitleCache(this.params?.id ?? '', track, cues);
+        this.applySubtitleCues(track, cues);
+        return;
+      }
+      hilog.warn(0x0, TAG, 'No direct cues for %{public}s, trying player pot path', track.languageCode);
+      this.loadCuesViaPlayerPot(track, seq, allowFallback);
+    }).catch((error: BusinessError) => {
+      if (seq !== this.subtitleSeq) {
+        return;
+      }
+      hilog.warn(0x0, TAG, 'Direct cue fetch failed: %{public}s, trying player pot path',
+        error.message ?? `${error.code}`);
+      this.loadCuesViaPlayerPot(track, seq, allowFallback);
+    });
+  }
+
+  private applySubtitleCues(track: SubtitleTrack, cues: SubtitleCue[]): void {
+    this.subtitleBusy = false;
+    this.subtitleCues = cues;
+    this.subtitleTrackLabel = subtitleTrackLabel(track);
+    if (cues.length > 0) {
+      const lastCue = cues[cues.length - 1];
+      hilog.info(0x0, TAG, 'Subtimeline lang=%{public}s count=%{public}d span=%{public}d-%{public}dms dur=%{public}ds cover=%{public}s',
+        track.languageCode, cues.length, cues[0].startMs, lastCue.endMs, Math.round(this.duration),
+        this.duration > 0 ? `${Math.round(lastCue.endMs / 1000 / this.duration * 100)}%` : '?');
+    }
+    this.startSubtitleTimer();
+    // 应用叠加层已就绪，隐藏播放器自带字幕渲染（pot 路径 steer 会让播放器显示同内容）。
+    this.hidePlayerCaptions();
+  }
+
+  private loadCuesViaPlayerPot(track: SubtitleTrack, seq: number, allowFallback: boolean): void {
+    this.fetchCuesViaPlayerPot(track, seq).then((cues: SubtitleCue[]) => {
+      if (seq !== this.subtitleSeq) {
+        return;
+      }
+      if (cues.length > 0) {
+        this.applySubtitleCues(track, cues);
+        return;
+      }
+      hilog.warn(0x0, TAG, 'Player pot path returned no cues for %{public}s', track.languageCode);
+      this.handleNoSubtitleCues(track, seq, allowFallback);
+    }).catch((error: BusinessError) => {
+      if (seq !== this.subtitleSeq) {
+        return;
+      }
+      hilog.warn(0x0, TAG, 'Player pot path failed: %{public}s', error.message ?? `${error.code}`);
+      this.handleNoSubtitleCues(track, seq, allowFallback);
+    });
+  }
+
+  /** 无可用 cues：自动翻译轨失败回退最优原声轨，否则标记失败。 */
+  private handleNoSubtitleCues(track: SubtitleTrack, seq: number, allowFallback: boolean): void {
+    if (this.subtitleCues.length > 0) {
+      // 另一条并发加载已成功上屏，忽略本次失败。
+      return;
+    }
+    if (allowFallback && track.autoTranslated) {
+      const fallback = pickOriginalTrack(this.subtitleTracks, this.uiLocale);
+      if (fallback && fallback.url !== track.url) {
+        hilog.info(0x0, TAG, 'Falling back to original track %{public}s', fallback.languageCode);
+        this.loadSubtitleTrack(fallback, seq, false);
+        return;
+      }
+    }
+    // 冷启动首视频常见 pot 捕获失败（播放器 BotGuard 未预热，steer 请求 429 后不重试）。
+    // 保持 busy 并延迟重试完整加载：约 90s 后播放器已铸 pot，捕获可成功。
+    if (this.subtitlePotRetry < 2 && this.subtitleSeq === seq && this.subtitleVideoId.length > 0) {
+      this.subtitlePotRetry++;
+      hilog.warn(0x0, TAG, 'Subtitle load failed, scheduled retry #%{public}d in 90s', this.subtitlePotRetry);
+      setTimeout(() => {
+        // 并发加载可能已成功（cues>0）或仍在进行（busy），此时不重试。
+        if (this.subtitleSeq === seq && this.subtitleCues.length === 0 && !this.subtitleBusy) {
+          hilog.info(0x0, TAG, 'Retrying subtitle load for %{public}s', track.languageCode);
+          this.loadSubtitleTrack(track, seq, allowFallback);
+        }
+      }, 90000);
+      return;
+    }
+    this.subtitleBusy = false;
+    this.subtitleTrackLabel = '';
+    this.subtitleFailed = true;
+    this.hidePlayerCaptions();
+  }
+
+  private chooseAutoSubtitles(): void {
+    this.menu = '';
+    this.subtitlesEnabled = true;
+    AppStorage.setOrCreate('qtubeSubtitlesEnabled', true);
+    const seq = ++this.subtitleSeq;
+    this.subtitleCues = [];
+    this.subtitleText = '';
+    this.subtitleTrackLabel = '';
+    this.activeSubtitleTrack = undefined;
+    this.subtitleFailed = false;
+    const track = pickSubtitleTrack(this.subtitleTracks, this.uiLocale);
+    if (!track) {
+      this.subtitleFailed = this.subtitleTracks.length === 0;
+      return;
+    }
+    this.loadSubtitleTrack(track, seq);
+  }
+
+  private chooseSubtitleTrack(track: SubtitleTrack): void {
+    this.menu = '';
+    this.subtitlesEnabled = true;
+    AppStorage.setOrCreate('qtubeSubtitlesEnabled', true);
+    const seq = ++this.subtitleSeq;
+    this.loadSubtitleTrack(track, seq);
+  }
+
+  private disableSubtitles(): void {
+    this.menu = '';
+    this.subtitlesEnabled = false;
+    AppStorage.setOrCreate('qtubeSubtitlesEnabled', false);
+    this.subtitleText = '';
+    this.stopSubtitleTimer();
+    this.hidePlayerCaptions();
+  }
+
+  private startSubtitleTimer(): void {
+    if (this.subtitleTimer >= 0) {
+      return;
+    }
+    this.lastSubtitlePollPos = -1;
+    this.lastSubtitleWall = Date.now();
+    this.subtitleTimer = setInterval(() => this.tickSubtitles(), 200);
+  }
+
+  private stopSubtitleTimer(): void {
+    if (this.subtitleTimer >= 0) {
+      clearInterval(this.subtitleTimer);
+      this.subtitleTimer = -1;
+    }
+  }
+
+  /** 200ms 刷新当前 cue：原生路径用播放器时钟，Web 路径在轮询间隔内插值。 */
+  private tickSubtitles(): void {
+    if (this.subtitleCues.length === 0 || !this.subtitlesEnabled) {
+      return;
+    }
+    const now = Date.now();
+    let position: number;
+    const native = this.nativeControl;
+    if (this.nativeVisible && native?.isActive()) {
+      position = native.currentTime();
+    } else {
+      if (this.playbackTime !== this.lastSubtitlePollPos) {
+        this.lastSubtitlePollPos = this.playbackTime;
+        this.lastSubtitleWall = now;
+      }
+      position = this.isPlaying && !this.isPaused && !this.dragging ?
+        // 插值上限 0.75s（轮询周期 500ms 的平滑），poll 停更/缓冲时字幕冻结在最近位置，
+        // 不会按墙钟跑赢视频。
+        this.playbackTime + Math.min((now - this.lastSubtitleWall) / 1000, 0.75) : this.playbackTime;
+    }
+    const text = findActiveSubtitleText(this.subtitleCues, Math.max(0, position) * 1000);
+    if (text !== this.subtitleText) {
+      this.subtitleText = text;
+    }
+  }
+
+  @Builder
+  subtitleTrackOption(track: SubtitleTrack) {
+    Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+      Row() {
+        Text(subtitleTrackLabel(track)).fontSize(13)
+          .fontColor(this.activeSubtitleTrack === track ? this.accent : INK).maxLines(1)
+        Blank()
+        if (this.activeSubtitleTrack === track) {
+          SymbolGlyph($r('sys.symbol.checkmark')).fontSize(14).fontColor([this.accent])
+        }
+      }.width('100%')
+    }.height(32).width('100%')
+      .accessibilityText(subtitleTrackLabel(track))
+      .onClick(() => this.chooseSubtitleTrack(track))
+  }
+
   @Builder
   captionsMenu() {
     Column({ space: 8 }) {
       Text(tr('字幕', this.uiLocale)).fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK)
+      if (this.subtitleBusy) {
+        Text(tr('正在加载字幕…', this.uiLocale)).fontSize(13).fontColor(SECONDARY)
+      } else if (this.subtitleFailed) {
+        Text(this.subtitleTracks.length > 0 ? tr('字幕加载失败，请重试', this.uiLocale) :
+          tr('未找到可用字幕', this.uiLocale)).fontSize(13).fontColor(SECONDARY)
+      } else if (!this.subtitlesEnabled || this.subtitleCues.length === 0) {
+        Text(tr('字幕已关闭', this.uiLocale)).fontSize(13).fontColor(SECONDARY)
+      } else {
+        Text(tr('当前：', this.uiLocale) + this.subtitleTrackLabel).fontSize(13)
+          .fontColor(SECONDARY).maxLines(2)
+      }
+      Button(tr('跟随应用语言', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL })
+        .height(32).width('100%').fontSize(13).fontColor(INK)
+        .onClick(() => this.chooseAutoSubtitles())
+      Scroll() {
+        Column({ space: 2 }) {
+          ForEach(this.subtitleTracks, (track: SubtitleTrack) => {
+            this.subtitleTrackOption(track)
+          }, (track: SubtitleTrack) => track.url)
+        }.width('100%')
+      }.width('100%').constraintSize({ maxHeight: 168 }).scrollBar(BarState.Auto)
+      if (this.subtitleCues.length > 0) {
+        Button(tr('关闭字幕', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .height(32).width('100%').fontSize(13).fontColor(INK)
+          .onClick(() => this.disableSubtitles())
+      }
       if (this.captionSize >= -1) {
+        Divider().color(COMMENT_LINE).margin({ top: 2, bottom: 2 })
         Text(tr('字号', this.uiLocale)).fontSize(13).fontColor(SECONDARY)
         Row() {
           ForEach(CAPTION_SIZES, (size: number) => {
@@ -2404,20 +3810,10 @@ export struct WatchPage {
               .onClick(() => this.controlPlayer('window.videoLinkPlayer?.setCaptionSize(' + size.toString() + ')'))
           }, (size: number) => size.toString())
         }.width('100%')
-      } else if (!this.captionsRequested) {
-        Button(tr('开启字幕', this.uiLocale), { type: ButtonType.Capsule }).height(38).fontSize(13)
-          .backgroundColor(this.accent).fontColor(SURFACE)
-          .onClick(() => {
-            this.captionsRequested = true;
-            this.menu = '';
-            this.openLink(this.params?.id || '', this.playbackTime, this.isPlaying);
-          })
-      } else {
-        Text(tr('当前播放器未报告可调字幕。字幕是否可用取决于片源。', this.uiLocale)).fontSize(13).fontColor(SECONDARY)
       }
       Button(tr('在 YouTube 管理字幕', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).height(36).fontSize(13)
         .fontColor(this.accent).onClick(() => this.openOfficialVideo())
-    }.width(234).padding(14)
+    }.width(252).padding(14)
   }
 
   private activeQualityPreference(): string {
@@ -2441,6 +3837,10 @@ export struct WatchPage {
     this.requestedQuality = value;
     hilog.info(0x0, TAG, 'Selecting quality %{public}s at %{public}d ms', value, Math.round(position * 1000));
     this.retriedNativePlayback = false;
+    this.nativeLoadRetries = 0;
+    this.liveQualityAdjusted = false;
+    this.liveBufferEpisodes = [];
+    this.liveBufferSince = 0;
     this.openLink(this.params.id, position, native?.shouldPlay() ?? !this.isPaused);
     this.showVideoControls();
   }
@@ -2694,6 +4094,171 @@ export struct WatchPage {
       .onClick(() => this.openComments()).accessibilityText(tr('展开评论', this.uiLocale))
   }
 
+  /** 详情区直播聊天预览卡：LIVE 标 + 最新一条实时消息，点开进入实时评论区。 */
+  @Builder
+  liveChatEntry() {
+    Stack() {
+      Column({ space: 8 }) {
+        Row({ space: 8 }) {
+          Text('LIVE').fontSize(10).fontWeight(FontWeight.Bold).fontColor(SURFACE)
+            .backgroundColor('#E62E2E').borderRadius(4).padding({ left: 5, right: 5, top: 2, bottom: 2 })
+          Text(tr('直播聊天', this.uiLocale)).fontSize(16).fontWeight(FontWeight.Bold)
+            .fontColor($r('sys.color.ohos_id_color_text_primary'))
+          if (this.liveViewers) {
+            Text(this.liveViewers).fontSize(11).fontColor(SECONDARY).maxLines(1).layoutWeight(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis }).margin({ left: 4, right: 6 })
+              .accessibilityText(this.liveViewers)
+          }
+          Blank()
+          Text(tr('展开', this.uiLocale)).fontSize(13).fontColor($r('sys.color.ohos_id_color_text_primary'))
+        }.width('100%')
+        if (this.liveChatBusy) {
+          Row({ space: 7 }) {
+            LoadingProgress().width(15).height(15).color(this.accent)
+            Text(tr('正在连接直播聊天', this.uiLocale)).fontSize(13).fontColor(SECONDARY)
+          }
+        } else if (this.liveMessages.length > 0) {
+          Text(this.liveAuthorPrefix(this.liveMessages[this.liveMessages.length - 1]) +
+            this.liveMessages[this.liveMessages.length - 1].message)
+            .fontSize(13).lineHeight(19).fontColor($r('sys.color.ohos_id_color_text_secondary'))
+            .width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        } else {
+          Text(this.liveChatNotice || tr('暂无消息', this.uiLocale)).fontSize(13).fontColor(SECONDARY)
+            .width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }.width('100%').height('100%').padding(12).alignItems(HorizontalAlign.Start)
+        .systemMaterial(this.detailGlass)
+    }.width('100%').height(this.liveChatBusy || this.liveMessages.length > 0 ? 86 : 56).borderRadius(17)
+      .border({ width: 1, color: DETAIL_GLASS_BORDER })
+      .onClick(() => this.openLiveChat()).accessibilityText(tr('展开直播聊天', this.uiLocale))
+  }
+
+  @Builder
+  liveMessageRow(message: LiveChatMessage) {
+    Row({ space: 9 }) {
+      if (message.avatar) {
+        Image(message.avatar).width(30).height(30).borderRadius(15).objectFit(ImageFit.Cover)
+          .accessibilityLevel('no')
+      } else {
+        Text(message.author.slice(0, 1)).width(30).height(30).fontSize(12).fontColor(this.accent)
+          .textAlign(TextAlign.Center).borderRadius(15).backgroundColor(PALE)
+      }
+      Column({ space: 3 }) {
+        Row({ space: 5 }) {
+          Text(message.author || 'YouTube').fontSize(12).fontWeight(FontWeight.Medium)
+            .fontColor(this.liveAuthorColor(message)).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (message.time) {
+            Text(message.time).fontSize(10).fontColor(SECONDARY)
+          }
+          if (message.badgeImage) {
+            Image(message.badgeImage).width(15).height(15).objectFit(ImageFit.Contain).accessibilityLevel('no')
+          } else if (message.badgeTooltip) {
+            Text(message.badgeTooltip).fontSize(9).fontColor(SECONDARY).maxLines(1)
+          }
+        }.width('100%')
+        if (message.amount) {
+          Row({ space: 6 }) {
+            Text(message.amount).fontSize(11).fontColor(SURFACE)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 }).borderRadius(4)
+              .backgroundColor(message.amountColor ? message.amountColor : this.accent)
+            Text(message.message).fontSize(13).fontColor(INK).layoutWeight(1).maxLines(3)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.width('100%').alignItems(VerticalAlign.Top)
+        } else {
+          Text(message.message).fontSize(13).lineHeight(19).fontColor(INK).width('100%')
+            .copyOption(CopyOptions.LocalDevice)
+        }
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+    }.width('100%').alignItems(VerticalAlign.Top)
+  }
+
+  /** 实时评论区：滚动跟随最新、可回看、可发言；失败/结束提供重试与 YouTube 兜底。 */
+  @Builder
+  liveChatPanel() {
+    Column() {
+      Row({ space: 9 }) {
+        Text('LIVE').fontSize(10).fontWeight(FontWeight.Bold).fontColor(SURFACE)
+          .backgroundColor('#E62E2E').borderRadius(4).padding({ left: 5, right: 5, top: 2, bottom: 2 })
+        Text(tr('直播聊天', this.uiLocale)).fontSize(19).fontColor(INK).fontWeight(FontWeight.Bold)
+        if (this.liveViewers) {
+          Text(this.liveViewers).fontSize(11).fontColor(SECONDARY).maxLines(1).layoutWeight(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis }).margin({ left: 4, right: 8 })
+            .accessibilityText(this.liveViewers)
+        }
+        if (this.liveChatBusy) {
+          LoadingProgress().width(16).height(16).color(this.accent)
+        }
+        Blank()
+        Button(tr('弹幕', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).fontSize(12).height(36)
+          .fontColor(this.liveOverlayOn ? this.accent : SECONDARY)
+          .accessibilityText(tr('弹幕', this.uiLocale) + (this.liveOverlayOn ? ' ✓' : ''))
+          .onClick(() => this.toggleLiveOverlay())
+        Button(tr('关闭', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).fontSize(13)
+          .fontColor(this.accent).height(40)
+          .accessibilityText(tr('关闭直播聊天', this.uiLocale)).onClick(() => this.closeLiveChat())
+      }.width('100%').height(52).padding({ left: 17, right: 12 })
+      Divider().color(COMMENT_LINE)
+      Stack({ alignContent: Alignment.Bottom }) {
+        Scroll(this.liveChatScroller) {
+          Column({ space: 14 }) {
+            if (this.liveChatFailed) {
+              Column({ space: 9 }) {
+                Text(this.liveChatNotice).fontSize(13).fontColor(SECONDARY)
+                Row({ space: 12 }) {
+                  Button(tr('重试', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL })
+                    .fontColor(this.accent).onClick(() => this.retryLiveChat())
+                  Button(tr('在 YouTube 查看直播聊天', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL })
+                    .fontColor(SECONDARY).onClick(() => this.openOfficialVideo())
+                }
+              }.width('100%')
+            } else if (this.liveMessages.length === 0) {
+              Text(this.liveChatBusy ? tr('正在连接直播聊天', this.uiLocale) :
+                (this.liveChatNotice || tr('暂无消息', this.uiLocale))).fontSize(14).fontColor(SECONDARY)
+            }
+            ForEach(this.liveMessages, (message: LiveChatMessage) => {
+              this.liveMessageRow(message)
+            }, (message: LiveChatMessage) => message.id)
+          }.width('100%').padding(17).alignItems(HorizontalAlign.Start)
+        }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
+          .onScroll((_xOffset: number, yOffset: number) => {
+            if (yOffset < 0) {
+              this.liveFollowTail = false;
+            }
+          })
+          .onReachEnd(() => {
+            this.liveFollowTail = true;
+          })
+        if (!this.liveFollowTail) {
+          Button(tr('回到最新', this.uiLocale), { type: ButtonType.Capsule }).fontSize(12).height(32)
+            .fontColor(SURFACE).backgroundColor(this.accent).margin({ bottom: 10 })
+            .onClick(() => {
+              this.liveFollowTail = true;
+              this.scrollLiveToBottom();
+            })
+        }
+      }.width('100%').layoutWeight(1)
+      if (this.liveSendFeedback) {
+        Text(this.liveSendFeedback).width('100%').fontSize(12).fontColor(SECONDARY)
+          .padding({ left: 16, bottom: 4 })
+      }
+      Row({ space: 8 }) {
+        TextInput({ placeholder: tr('说点什么…', this.uiLocale), text: this.liveDraft })
+          .layoutWeight(1).height(40).fontSize(14).backgroundColor(PALE)
+          .onChange(value => { this.liveDraft = value; })
+          .onSubmit(() => {
+            this.sendLiveDraft();
+          })
+        Button(tr('发送', this.uiLocale), { type: ButtonType.Capsule }).height(36).fontSize(13)
+          .backgroundColor(this.accent)
+          .enabled(Boolean(this.liveDraft.trim()) && !this.liveSendBusy)
+          .onClick(() => {
+            this.sendLiveDraft();
+          })
+      }.width('100%').padding({ left: 14, right: 14, bottom: 12 })
+    }.width('100%').layoutWeight(1).backgroundColor($r('app.color.page_surface'))
+  }
+
   @Builder
   videoMetadataRow() {
     Row({ space: 6 }) {
@@ -2726,12 +4291,18 @@ export struct WatchPage {
               Row({ space: 8 }) {
                 Text(this.playerError).fontSize(13).fontColor(SECONDARY).layoutWeight(1)
                 Button(tr('重试', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).fontColor(this.accent)
-                  .onClick(() => { this.openLink(this.params?.id || ''); })
+                  .onClick(() => { this.manualPlayerRetry(); })
               }.width('100%')
             }
-            Text(this.title || tr('视频详情', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
+            Text(this.displayTitle() || tr('视频详情', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
               .width('100%').textAlign(TextAlign.Start).maxLines(this.descriptionOpen ? 7 : 2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.titleTranslation) {
+              Button(this.titleShowOriginal ? tr('显示翻译', this.uiLocale) : tr('显示原文', this.uiLocale),
+                { buttonStyle: ButtonStyleMode.TEXTUAL })
+                .fontSize(12).height(30).padding({ left: 0, right: 8 }).fontColor(SECONDARY)
+                .onClick(() => this.toggleTitleOriginal())
+            }
             if (this.views || this.description || this.channel) {
               Navigation()
                 .mode(NavigationMode.Stack)
@@ -2763,9 +4334,7 @@ export struct WatchPage {
               }
 
               if (this.liveChat) {
-                Button(tr('在 YouTube 查看直播聊天', this.uiLocale), { type: ButtonType.Capsule })
-                  .height(38).fontSize(13).fontColor(this.accent).backgroundColor(PALE)
-                  .onClick(() => this.openOfficialVideo())
+                this.liveChatEntry()
               }
               Navigation()
                 .mode(NavigationMode.Stack)
@@ -2824,11 +4393,13 @@ export struct WatchPage {
             Text(comment.date).fontSize(11).fontColor(SECONDARY).maxLines(1)
           }
         }.width('100%')
-        Text(comment.message).width('100%').fontSize(14).lineHeight(21).fontColor(INK)
+        Text(this.commentBodyText(comment)).width('100%').fontSize(14).lineHeight(21).fontColor(INK)
           .copyOption(CopyOptions.LocalDevice)
         if (this.commentTranslations[comment.id]) {
-          Text(this.commentTranslations[comment.id]).width('100%').fontSize(13).lineHeight(19)
-            .fontColor(SECONDARY).copyOption(CopyOptions.LocalDevice)
+          Button(this.commentShowOriginal[comment.id] ? tr('显示翻译', this.uiLocale) : tr('显示原文', this.uiLocale),
+            { buttonStyle: ButtonStyleMode.TEXTUAL })
+            .fontSize(12).height(30).padding({ left: 0, right: 8 }).fontColor(SECONDARY)
+            .onClick(() => this.toggleCommentOriginal(comment.id))
         }
         this.commentActions(comment)
         if (!nested && !this.replyParent && comment.repliesLabel) {
@@ -3006,7 +4577,7 @@ export struct WatchPage {
           .width('100%').height('100%').opacity(0).hitTestBehavior(HitTestMode.None)
           .accessibilityLevel('no-hide-descendants')
       }
-      if (this.params?.id && !this.params.localPath && !this.standby) {
+      if (this.params?.id && !this.params.localPath && !this.standby && this.detailsAllowed) {
         Web({ src: youtubeLocalizedUrl(EMBED_ORIGIN + '/watch?v=' + this.params.id), controller: this.detailsController })
           .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
           .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
@@ -3034,11 +4605,13 @@ export struct WatchPage {
         if (!this.fullscreen && !this.minimized && !this.initialVideo.shorts) {
           if (this.params?.localPath) {
             Column({ space: 8 }) {
-              Text(this.title).fontSize(17).fontColor(INK).fontWeight(FontWeight.Bold)
+              Text(this.displayTitle()).fontSize(17).fontColor(INK).fontWeight(FontWeight.Bold)
               Text(this.channel).fontSize(13).fontColor(SECONDARY)
             }.width('100%').alignItems(HorizontalAlign.Start).padding(16)
           } else if (this.commentsOpen) {
             this.commentsPanel()
+          } else if (this.liveChatOpen) {
+            this.liveChatPanel()
           } else {
             this.videoInfo()
           }

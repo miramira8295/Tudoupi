@@ -4,6 +4,7 @@ import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { updateSystemUiLanguage } from './i18n/UiLanguage';
 import { NetworkProxyConfig } from './network/NetworkProxyConfig';
+import { SubtitleLlmConfig } from './player/SubtitleLlmConfig';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want): void {
@@ -26,6 +27,7 @@ export default class EntryAbility extends UIAbility {
       webview.WebviewController.setWebDebuggingAccess(true);
     }
     this.initNetworkProxy();
+    SubtitleLlmConfig.init(this.context);
   }
 
   /** 启动时应用已保存的代理配置（WebView override / 应用级代理 / SOCKS5 桥）。 */

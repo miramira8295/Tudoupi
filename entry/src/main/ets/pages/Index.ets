@@ -5,7 +5,7 @@ import { bundleManager, common, ConfigurationConstant, Want } from '@kit.Ability
 import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { http } from '@kit.NetworkKit';
-import { pasteboard } from '@kit.BasicServicesKit';
+import { pasteboard, BusinessError } from '@kit.BasicServicesKit';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
 import { HomeCache } from '../feed/HomeCache';
 import { ADVANCE_HOME_FEED, decodeHomeCards, HOME_DEFAULT, HomeCard, HomeSnapshot, READ_HOME_CARDS } from '../feed/HomeSnapshot';
@@ -22,10 +22,12 @@ import { DownloadedVideo, DownloadLibrary } from '../player/DownloadLibrary';
 import { WatchedVideo, WatchHistory } from '../player/WatchHistory';
 import { SettingChoice, CONTENT_LANGUAGES, CONTENT_REGIONS, DEFAULT_QUALITY, QUALITY_CHOICES,
   youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
-import { decodeChips, FeedChip, HOME_BRAND, NO_HOME_RECOMMENDATIONS, PUBLIC_HOME, READ_CHIPS, selectChipScript,
+import { decodeChips, FeedChip, NO_HOME_RECOMMENDATIONS, PUBLIC_HOME, READ_CHIPS, selectChipScript,
   YOUTUBE_HOME } from '../feed/YouTubeFeed';
 import { NetworkProxyConfig, NetworkProxyStatus } from '../network/NetworkProxyConfig';
 import { ProxyHttp } from '../network/ProxyHttp';
+import { SubtitleLlmConfig } from '../player/SubtitleLlmConfig';
+import { testLlmConnection } from '../player/SubtitleTranslator';
 
 const INK = $r('app.color.page_text');
 const MUTED = $r('app.color.page_secondary');
@@ -74,6 +76,7 @@ const APPEARANCE_ROUTE = 'appearance';
 const LOCALE_ROUTE = 'locale';
 const PLAYBACK_ROUTE = 'playback';
 const NETWORK_ROUTE = 'network';
+const SUBTITLE_LLM_ROUTE = 'subtitle-llm';
 const ABOUT_ROUTE = 'about';
 const BROWSE_PREFIX = 'browse:';
 const LOGIN_ROUTE = 'youtube-login';
@@ -86,6 +89,23 @@ const LOGIN_URL = 'https://accounts.google.com/ServiceLogin?service=youtube&uile
 const DOWNLOADS_ROUTE = 'downloads';
 const HISTORY_ROUTE = 'history';
 const SEARCH_ROUTE = 'search';
+const OSS_ROUTE = 'open-source';
+const GITHUB_REPO_URL = 'https://github.com/mychinaboy/Tudoupi';
+
+interface OpenSourceProject {
+  name: string;
+  author: string;
+  desc: string;
+  url: string;
+  symbol: Resource;
+}
+
+const OPEN_SOURCE_PROJECTS: OpenSourceProject[] = [
+  { name: 'Qtube', author: 'llnode', desc: '本项目基于的开源上游项目。',
+    url: 'https://github.com/llnode/Qtube', symbol: $r('sys.symbol.play_round_triangle') },
+  { name: 'YourPipe', author: 'Ember5843', desc: '为 HarmonyOS 打造的开源第三方 YouTube 客户端。',
+    url: 'https://github.com/Ember5843/YourPipe', symbol: $r('sys.symbol.rectangle_on_rectangle') }
+];
 const COLOR_MODES: SettingChoice[] = [
   { label: '跟随系统', value: 'system' }, { label: '浅色', value: 'light' }, { label: '深色', value: 'dark' }
 ];
@@ -123,7 +143,6 @@ struct Index {
   @StorageLink('videoLinkAccent') accent: string = ACCENTS[0].value;
   @State tabHeight: number = DEFAULT_TAB_HEIGHT;
   @State tabBarHidden: boolean = false;
-  @State premiumBrand: boolean = false;
   @State appearanceMessage: string = '';
   @State colorMode: string = 'system';
   @State settingsMessage: string = '';
@@ -175,6 +194,12 @@ struct Index {
   @State proxyPass: string = '';
   @State proxyTesting: boolean = false;
   @State proxyMessage: string = '';
+  @State llmBaseUrl: string = 'https://api.siliconflow.cn';
+  @State llmModel: string = 'THUDM/GLM-4-9B-0414';
+  @State llmApiKey: string = '';
+  @State llmTesting: boolean = false;
+  @State llmMessage: string = '';
+  private llmTestGeneration: number = 0;
   @StorageLink('networkProxyStatus') proxyStatus: NetworkProxyStatus = new NetworkProxyStatus();
   private proxyTestGeneration: number = 0;
   private browseTitles: Map<string, string> = new Map();
@@ -249,6 +274,7 @@ struct Index {
   aboutToAppear(): void {
     this.loadAppearance().then(() => this.loadCachedHome());
     this.loadProxyConfig();
+    this.loadSubtitleLlmConfig();
     AppStorage.setOrCreate('uiContext', this.getUIContext());
     bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).then(info => {
       this.appVersion = info.versionName;
@@ -550,6 +576,62 @@ struct Index {
     } finally {
       if (generation === this.proxyTestGeneration) {
         this.proxyTesting = false;
+      }
+    }
+  }
+
+  private loadSubtitleLlmConfig(): void {
+    const cfg = SubtitleLlmConfig.load();
+    this.llmBaseUrl = cfg.baseUrl;
+    this.llmModel = cfg.model;
+    this.llmApiKey = cfg.apiKey;
+  }
+
+  private persistSubtitleLlm(): void {
+    const cfg = new SubtitleLlmConfig();
+    cfg.baseUrl = this.llmBaseUrl.trim().length > 0 ? this.llmBaseUrl.trim() : 'https://api.siliconflow.cn';
+    cfg.model = this.llmModel.trim().length > 0 ? this.llmModel.trim() : 'THUDM/GLM-4-9B-0414';
+    cfg.apiKey = this.llmApiKey.trim();
+    SubtitleLlmConfig.update(cfg);
+  }
+
+  /** "我的"页 AI 翻译行右侧摘要。 */
+  private subtitleLlmSubtitle(): string {
+    const cfg = SubtitleLlmConfig.load();
+    if (!cfg.isReady()) {
+      return tr('未配置（使用免费翻译）', this.uiLocale);
+    }
+    return cfg.model;
+  }
+
+  private async runLlmTest(): Promise<void> {
+    if (this.llmTesting) {
+      return;
+    }
+    this.persistSubtitleLlm();
+    const cfg = SubtitleLlmConfig.load();
+    if (!cfg.isReady()) {
+      this.llmMessage = tr('请先填写 API 密钥', this.uiLocale);
+      return;
+    }
+    this.llmTesting = true;
+    this.llmMessage = tr('正在测试…', this.uiLocale);
+    const generation = ++this.llmTestGeneration;
+    try {
+      await testLlmConnection();
+      if (generation !== this.llmTestGeneration) {
+        return;
+      }
+      this.llmMessage = tr('连接成功', this.uiLocale);
+    } catch (error) {
+      if (generation !== this.llmTestGeneration) {
+        return;
+      }
+      const err = error as BusinessError;
+      this.llmMessage = tr('连接失败：', this.uiLocale) + (err.message ?? `${err.code}`);
+    } finally {
+      if (generation === this.llmTestGeneration) {
+        this.llmTesting = false;
       }
     }
   }
@@ -899,12 +981,14 @@ struct Index {
   }
 
   private queueShortWarmup(): void {
-    if (!this.shortsSliding && this.watchParams?.shorts && this.watchParams.id === this.shortReadyId &&
-      AppStorage.get<string>('qtubeMseSource') === 'rolling') {
-      const next = this.shortsHistory[this.shortsIndex + 1];
-      if (next && next.id !== this.shortsStandby?.id) {
-        this.shortsStandby = next;
-        hilog.info(0, 'QtubeShorts', 'Scheduled next media warmup');
+    if (!this.shortsSliding && this.watchParams?.shorts && this.watchParams.id === this.shortReadyId) {
+      const mode = AppStorage.get<string>('qtubeMseSource');
+      if (mode === 'rolling' || mode === undefined || mode === '') {
+        const next = this.shortsHistory[this.shortsIndex + 1];
+        if (next && next.id !== this.shortsStandby?.id) {
+          this.shortsStandby = next;
+          hilog.info(0, 'QtubeShorts', 'Scheduled next media warmup');
+        }
       }
     }
   }
@@ -935,48 +1019,37 @@ struct Index {
     });
   }
 
-  private shortRows(): HomeCard[][] {
-    const cards = this.listShorts();
-    const rows: HomeCard[][] = [];
-    for (let index = 0; index < cards.length; index += 2) {
-      rows.push(cards.slice(index, index + 2));
-    }
-    return rows;
-  }
-
   @Builder
   shortsList() {
-    Refresh({ refreshing: $$this.shortsRefreshing }) {
-      Scroll() {
-        Column({ space: 14 }) {
-          if (!this.listShorts().length) {
-            if (this.shortsError) {
-              Button(tr('重试', this.uiLocale)).onClick(() => this.refreshShorts())
-            } else {
-              LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 18 })
+    if (this.listShorts().length) {
+      Refresh({ refreshing: $$this.shortsRefreshing }) {
+        Grid() {
+          ForEach(this.listShorts(), (card: HomeCard) => {
+            GridItem() { qtubeVideoCard(card, () => this.openHomeCard(card), 9 / 16, this.uiLocale) }.align(Alignment.Top)
+          }, (card: HomeCard) => card.id + card.title + card.author + card.stats + card.image + card.duration)
+        }.columnsTemplate('1fr 1fr').columnsGap(10).rowsGap(14)
+          .width('100%').height('100%')
+          .padding({ left: 14, right: 14, top: 5, bottom: this.tabBarSpace() + 20 + this.feedTabInset() })
+          .scrollBar(BarState.Off).onReachEnd(() => {
+            if (!this.shortsRefreshRunning && !this.watchParams?.shorts &&
+              this.shortsHistory.length >= this.shortsListGoal) {
+              this.shortsListGoal += 9;
+              this.prefetchShorts(this.shortsGeneration);
             }
-          }
-          ForEach(this.shortRows(), (cards: HomeCard[]) => {
-            Row({ space: 10 }) {
-              ForEach(cards, (card: HomeCard) => {
-                Column() { qtubeVideoCard(card, () => this.openHomeCard(card), 9 / 16, this.uiLocale) }.layoutWeight(1)
-              }, (card: HomeCard) => card.id)
-              if (cards.length === 1) {
-                Blank().layoutWeight(1)
-              }
-            }.width('100%').alignItems(VerticalAlign.Top)
-          }, (cards: HomeCard[]) => cards.map(card => card.id).join('|'))
-        }.width('100%').padding({ left: 14, right: 14, top: 5, bottom: this.tabBarSpace() + 20 + this.feedTabInset() })
-      }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off).onReachEnd(() => {
-        if (!this.shortsRefreshRunning && !this.watchParams?.shorts &&
-          this.shortsHistory.length >= this.shortsListGoal) {
-          this.shortsListGoal += 9;
-          this.prefetchShorts(this.shortsGeneration);
-        }
-      }).onDidScroll((_xOffset: number, yOffset: number, scrollState: ScrollState) => {
-        this.onFeedScroll(yOffset, scrollState);
-      })
-    }.width('100%').height('100%').onRefreshing(() => this.refreshShorts())
+          })
+          .onDidScroll((scrollOffset: number, scrollState: ScrollState) => {
+            this.onFeedScroll(scrollOffset, scrollState);
+          })
+      }.width('100%').height('100%').onRefreshing(() => this.refreshShorts())
+    } else if (this.shortsError) {
+      Column() {
+        Button(tr('重试', this.uiLocale)).onClick(() => this.refreshShorts())
+      }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+    } else {
+      Column() {
+        LoadingProgress().width(28).height(28).color(this.accent)
+      }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+    }
   }
 
   private shortCard(item: WatchParams): HomeCard {
@@ -1311,10 +1384,6 @@ struct Index {
           this.homeSourceKey = key;
           this.showHome(displayed);
           this.finishHome();
-          const brand = await this.homeWeb.runJavaScript(HOME_BRAND);
-          if (generation === this.homeGeneration && brand) {
-            this.premiumBrand = brand === 'premium' || brand === '"premium"';
-          }
           return;
         }
         if (!this.homeFallback && !this.requestedChip && attempt >= 3) {
@@ -1481,9 +1550,13 @@ struct Index {
   header() {
     Row({ space: 9 }) {
       if (this.activeTab === 0) {
-        Image(this.premiumBrand ? $r('app.media.youtube_premium_wordmark') : $r('app.media.youtube_wordmark'))
-          .width(this.premiumBrand ? 135 : 105).height(25).objectFit(ImageFit.Contain)
-          .accessibilityText(this.premiumBrand ? 'YouTube Premium' : 'YouTube')
+        Row({ space: 7 }) {
+          Image($r('app.media.tudoupi_icon'))
+            .width(28).height(28).borderRadius(7).objectFit(ImageFit.Cover)
+          Image($r('app.media.tudoupi_wordmark'))
+            .width(79).height(28).objectFit(ImageFit.Contain).offset({ y: 3 })
+        }.alignItems(VerticalAlign.Center)
+        .accessibilityText('tudoupi')
       } else {
         Text([tr('首页', this.uiLocale), 'Shorts', tr('订阅', this.uiLocale), tr('我的', this.uiLocale)][this.activeTab])
           .fontSize(19).fontWeight(FontWeight.Bold).fontColor(INK)
@@ -1768,6 +1841,23 @@ struct Index {
   }
 
   @Builder
+  aboutProjectRow(project: OpenSourceProject) {
+    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+      Row({ space: 12 }) {
+        SymbolGlyph(project.symbol).fontSize(24).fontColor([this.accent])
+        Column({ space: 3 }) {
+          Text(project.name).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).maxLines(1)
+          Text(project.author).fontSize(12).fontColor(MUTED).maxLines(1)
+          Text(tr(project.desc, this.uiLocale)).fontSize(12).fontColor(MUTED).lineHeight(17).maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(12).fontColor([$r('app.color.settings_chevron')])
+      }.width('100%').alignItems(VerticalAlign.Center).padding({ left: 16, right: 14, top: 12, bottom: 12 })
+    }.width('100%').padding(0).backgroundColor(Color.Transparent)
+      .accessibilityText(project.name).onClick(() => this.openAboutLink(project.url))
+  }
+
+  @Builder
   appearanceDestination(name: string) {
     if (name === SEARCH_ROUTE) {
       NavDestination() {
@@ -1980,6 +2070,61 @@ struct Index {
         }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
       }.title(tr('网络', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
         .onShown(() => NetworkProxyConfig.publishStatus())
+    } else if (name === SUBTITLE_LLM_ROUTE) {
+      NavDestination() {
+        Scroll() {
+          Column({ space: 10 }) {
+            Text(tr('字幕和评论的自动翻译优先使用下方 OpenAI 兼容端点（自备 API 密钥）；未配置或失败时回退免费翻译服务（出口 IP 被 Google 风控时建议配置本端点）。', this.uiLocale))
+              .fontSize(13).fontColor(MUTED).width('100%')
+            Text(tr('接口地址（Base URL）', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold)
+              .fontColor(INK).margin({ top: 8 })
+            TextInput({ text: this.llmBaseUrl, placeholder: 'https://api.siliconflow.cn' })
+              .height(46).fontSize(15).fontColor(INK).backgroundColor(LIGHT).borderRadius(15)
+              .padding({ left: 14, right: 14 })
+              .onChange((value: string) => {
+                this.llmBaseUrl = value.trim();
+                this.llmMessage = '';
+              })
+              .onSubmit(() => this.persistSubtitleLlm())
+            Text(tr('示例：硅基流动填 https://api.siliconflow.cn（带不带 /v1 均可）；DeepSeek 填 https://api.deepseek.com。', this.uiLocale))
+              .fontSize(12).fontColor(MUTED)
+            Text(tr('模型', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 8 })
+            TextInput({ text: this.llmModel, placeholder: 'THUDM/GLM-4-9B-0414' })
+              .height(46).fontSize(15).fontColor(INK).backgroundColor(LIGHT).borderRadius(15)
+              .padding({ left: 14, right: 14 })
+              .onChange((value: string) => {
+                this.llmModel = value.trim();
+                this.llmMessage = '';
+              })
+              .onSubmit(() => this.persistSubtitleLlm())
+            Text(tr('API 密钥', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 8 })
+            TextInput({ text: this.llmApiKey, placeholder: 'sk-…' })
+              .height(46).fontSize(15).fontColor(INK).backgroundColor(LIGHT).borderRadius(15)
+              .padding({ left: 14, right: 14 }).type(InputType.Password)
+              .onChange((value: string) => {
+                this.llmApiKey = value.trim();
+                this.llmMessage = '';
+              })
+              .onSubmit(() => this.persistSubtitleLlm())
+            Button(tr('保存', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+              .width('100%').height(46).fontSize(15).backgroundColor(LIGHT).fontColor(INK)
+              .onClick(() => {
+                this.persistSubtitleLlm();
+                this.llmMessage = tr('已保存', this.uiLocale);
+              })
+              .margin({ top: 10 })
+            Button(this.llmTesting ? tr('正在测试…', this.uiLocale) : tr('测试连接', this.uiLocale),
+              { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+              .width('100%').height(46).fontSize(15).backgroundColor(this.accent).fontColor(SURFACE)
+              .enabled(!this.llmTesting)
+              .onClick(() => this.runLlmTest())
+            if (this.llmMessage) {
+              Text(this.llmMessage).fontSize(13).fontColor(MUTED).width('100%')
+            }
+          }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start)
+            .padding({ left: 18, right: 18, top: 14, bottom: 28 })
+        }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
+      }.title(tr('AI 翻译', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
     } else if (name === APPEARANCE_ROUTE) {
       NavDestination() {
         Scroll() {
@@ -2036,21 +2181,43 @@ struct Index {
             Column() {
               this.aboutInfoRow('包名', 'com.cex.tudoupi', () => this.copyAboutText('com.cex.tudoupi'))
               Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 14 })
-              this.aboutInfoRow('开源项目', 'github.com/llnode/Qtube',
-                () => this.openAboutLink('https://github.com/llnode/Qtube'))
-              Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 14 })
-              this.aboutInfoRow('播放器来源', 'github.com/Ember5843/YourPipe',
-                () => this.openAboutLink('https://github.com/Ember5843/YourPipe'))
+              this.aboutInfoRow('GitHub 仓库', 'mychinaboy/Tudoupi', () => this.openAboutLink(GITHUB_REPO_URL))
+            }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
+              .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+
+            Text(tr('项目信息', this.uiLocale)).fontSize(13).fontColor(MUTED)
+              .width('100%').padding({ left: 12, top: 14 })
+            Column() {
+              this.aboutInfoRow('开源项目', 'Qtube · YourPipe',
+                () => this.appearanceRoutes.pushPathByName(OSS_ROUTE, undefined))
             }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
               .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
 
             Column({ space: 3 }) {
-              Text('Tudoupi v' + this.appVersion).fontSize(11).fontColor(MUTED)
+              Text('Tudoupi v' + this.appVersion + ' · GPL-3.0').fontSize(11).fontColor(MUTED)
               Text('© 2026 Tudoupi').fontSize(11).fontColor(MUTED)
             }.width('100%').padding({ top: 18, bottom: 30 }).alignItems(HorizontalAlign.Center)
           }.width('100%').constraintSize({ maxWidth: 560 }).padding({ left: 16, right: 16 })
         }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
       }.title(tr('关于', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+    } else if (name === OSS_ROUTE) {
+      NavDestination() {
+        Scroll() {
+          Column() {
+            Column() {
+              ForEach(OPEN_SOURCE_PROJECTS, (project: OpenSourceProject, index: number) => {
+                this.aboutProjectRow(project)
+                if (index < OPEN_SOURCE_PROJECTS.length - 1) {
+                  Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 14 })
+                }
+              }, (project: OpenSourceProject) => project.name)
+            }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
+              .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+            Text(tr('点击可打开项目主页', this.uiLocale)).fontSize(11).fontColor(MUTED)
+              .width('100%').textAlign(TextAlign.Center).padding({ top: 12, bottom: 8 })
+          }.width('100%').constraintSize({ maxWidth: 560 }).padding({ left: 16, right: 16, top: 12 })
+        }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
+      }.title(tr('开源项目', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
     }
   }
 
@@ -2131,6 +2298,9 @@ struct Index {
       Column() {
         this.mineSettingRow(tr('播放设置', this.uiLocale), tr(QUALITY_CHOICES.find(choice => choice.value === this.quality)?.label ?? '', this.uiLocale),
           $r('app.media.settings_playback'), $r('app.color.settings_badge_playback'), PLAYBACK_ROUTE)
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 53, right: 14 })
+        this.mineSettingRow(tr('AI 翻译', this.uiLocale), this.subtitleLlmSubtitle(),
+          $r('app.media.settings_subtitles'), $r('app.color.settings_badge_playback'), SUBTITLE_LLM_ROUTE)
       }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
         .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
       Text(tr('网络', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12, top: 5 })
