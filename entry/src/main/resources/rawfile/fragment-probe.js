@@ -93,6 +93,7 @@
     };
     const qualityTokens = ['highres', 'hd2160', 'hd1440', 'hd1080', 'hd720',
       'large', 'medium', 'small', 'tiny'];
+    const qualityHeights = [4320, 2160, 1440, 1080, 720, 480, 360, 240, 144];
     const preferredQuality = params.get('qtubeQuality') || globalThis.qtubePreferredQuality || '';
     let selectedQuality = '';
     let qualities = [];
@@ -113,6 +114,11 @@
         try {
           player.setPlaybackQualityRange(selected, selected);
           selectedQuality = selected;
+          const appliedHeight = qualityHeights[qualityTokens.indexOf(selected)];
+          // 目标档位不可用时会回退到最近的较低档；同步采集高度，避免滚动采集一直等待而卡死。
+          if (window.qtubeRequestedVideoHeight > 0 && window.qtubeRequestedVideoHeight !== appliedHeight) {
+            window.qtubeRequestedVideoHeight = appliedHeight;
+          }
         } catch (_) {}
       }
     };

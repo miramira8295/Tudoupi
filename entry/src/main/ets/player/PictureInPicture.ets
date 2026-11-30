@@ -81,8 +81,8 @@ export const PIP_FRAME_SCRIPT = `
     if (!preferredQuality || preferredQuality === 'auto') return;
     const targetIndex = qualities.indexOf(preferredQuality);
     if (targetIndex < 0) return;
-    const selected = explicitQuality ? (allowed.includes(preferredQuality) ? preferredQuality : '') :
-      qualities.slice(targetIndex).find(level => allowed.includes(level));
+    // 目标档位不可用时回退到最近的较低档，避免画质请求静默失效。
+    const selected = qualities.slice(targetIndex).find(level => allowed.includes(level));
     if (selected && selected !== selectedQuality && typeof player.setPlaybackQualityRange === 'function') {
       try {
         player.setPlaybackQualityRange(selected, selected);

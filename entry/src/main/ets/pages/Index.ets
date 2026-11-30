@@ -1951,7 +1951,7 @@ struct Index {
             Text(tr('默认清晰度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
             ForEach(QUALITY_CHOICES, (choice: SettingChoice) => {
               SettingChoiceButton({
-                label: choice.label, selected: this.quality === choice.value,
+                label: tr(choice.label, this.uiLocale), selected: this.quality === choice.value,
                 onSelect: () => {
                   this.quality = choice.value;
                   this.storeSetting('quality', choice.value);

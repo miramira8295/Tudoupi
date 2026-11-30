@@ -322,6 +322,8 @@ export struct WatchPage {
   private liveBufferSince: number = 0;
   private liveBufferEpisodes: number[] = [];
   private liveQualityAt: number = 0;
+  private liveStallTime: number = -1;
+  private liveStallSince: number = 0;
   private playerLoadRetries: number = 0;
   private playerRetryTimer: number = -1;
   @State initialLoadDone: boolean = false;
@@ -2118,9 +2120,9 @@ export struct WatchPage {
   }
 
   /**
-   * 直播自适应画质：仅原生转码播放生效。持续 ≥4s 的缓冲记一次事件，
-   * 90s 内 ≥2 次自动降一档（至少间隔 45s）；稳定 3 分钟自动升一档，升到顶则恢复"自动"。
-   * 用户手动选清晰度后本次会话内不再自动调整。
+   * 直播自适应画质：仅原生转码播放生效。持续 ≥4s 的缓冲记一次事件（含起播等待与
+   * 已起播后的进度冻结卡顿），90s 内 ≥2 次自动降一档（至少间隔 45s）；稳定 3 分钟自动
+   * 升一档，升到顶则恢复"自动"。用户手动选清晰度后本次会话内不再自动调整。
    */
   private trackLiveAdaptive(): void {
     const now = Date.now();
@@ -2129,6 +2131,7 @@ export struct WatchPage {
       !this.usesNativePlayback() ||
       (this.activeQualityPreference() !== 'auto' && !this.liveQualityAdjusted)) {
       this.liveBufferSince = 0;
+      this.liveStallSince = 0;
       return;
     }
     if (this.isWaitingToPlay) {
@@ -2140,6 +2143,25 @@ export struct WatchPage {
       }
     } else {
       this.liveBufferSince = 0;
+    }
+    // 已起播后转码流缓冲耗尽表现为进度冻结：同样按缓冲事件计数。
+    const native = this.nativeControl;
+    if (native?.isActive() && this.nativeVisible && native.shouldPlay()) {
+      const time = native.currentTime();
+      if (this.liveStallTime >= 0 && Math.abs(time - this.liveStallTime) < 0.04) {
+        if (this.liveStallSince === 0) {
+          this.liveStallSince = now;
+        } else if (now - this.liveStallSince >= 4000) {
+          this.liveStallSince = 0;
+          this.liveBufferEpisodes.push(now);
+        }
+      } else {
+        this.liveStallSince = 0;
+      }
+      this.liveStallTime = time;
+    } else {
+      this.liveStallSince = 0;
+      this.liveStallTime = -1;
     }
     this.liveBufferEpisodes = this.liveBufferEpisodes.filter((at: number): boolean => now - at < 90000);
     if (this.liveBufferEpisodes.length >= 2 && now - this.liveQualityAt > 45000) {
