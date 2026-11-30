@@ -1,7 +1,7 @@
 import { common, wantAgent } from '@kit.AbilityKit';
 import { avSession } from '@kit.AVSessionKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog } from '../utils/AppHilog';
 import { image } from '@kit.ImageKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 
@@ -257,7 +257,8 @@ export class BackgroundPlayback {
       actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
     });
     const task = await backgroundTaskManager.startBackgroundRunning(this.context, ['audioPlayback'], agent);
-    this.taskId = task.continuousTaskId;
-    hilog.info(0x0, 'QtubeRelay', 'Background audio task registered id=%{public}d', this.taskId);
+    const taskId = task.continuousTaskId;
+    this.taskId = taskId;
+    hilog.info(0x0, 'QtubeRelay', 'Background audio task registered id=%{public}d', taskId ?? -1);
   }
 }

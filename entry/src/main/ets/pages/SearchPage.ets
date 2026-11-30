@@ -2,7 +2,7 @@ import { tr } from '../i18n/UiLanguage';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { http } from '@kit.NetworkKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog } from '../utils/AppHilog';
 import { HomeCard } from '../feed/HomeSnapshot';
 import { youtubeLocalizedUrl } from '../player/PlaybackPreferences';
 import { NativeBrowsePage } from './NativeBrowsePage';

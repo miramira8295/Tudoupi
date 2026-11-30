@@ -2,7 +2,7 @@ import { connection } from '@kit.NetworkKit';
 import { webview } from '@kit.ArkWeb';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog } from '../utils/AppHilog';
 import {
   AppHttpProxySnapshot,
   AppProxyKind,

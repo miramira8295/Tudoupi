@@ -1,5 +1,5 @@
 import bridge from 'libqtube_player.so';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog } from '../utils/AppHilog';
 import { image } from '@kit.ImageKit';
 import { BackgroundPlayback } from './BackgroundPlayback';
 
@@ -23,6 +23,14 @@ export class MpvControlPlayer {
   private base: number;
   private background?: BackgroundPlayback;
   private title: string = 'Tudoupi';
+  private cacheSec: number = 0;
+  private speedBps: number = 0;
+  private bitrateBps: number = 0;
+  private fpsValue: number = 0;
+  private widthPx: number = 0;
+  private droppedCount: number = 0;
+  private decoderName: string = '';
+  private formatName: string = '';
   private onStarted?: () => void;
   private onCompleted?: () => void;
   private onFailure?: () => void;
@@ -53,6 +61,16 @@ export class MpvControlPlayer {
     if (sample.aspect > 0) {
       this.aspect = sample.aspect;
     }
+    this.cacheSec = sample.cacheDuration;
+    this.speedBps = sample.downloadSpeed;
+    this.bitrateBps = sample.videoBitrate;
+    this.fpsValue = sample.fps;
+    if (sample.videoWidth > 0) {
+      this.widthPx = sample.videoWidth;
+    }
+    this.droppedCount = sample.droppedFrames;
+    this.decoderName = sample.decoder;
+    this.formatName = sample.videoFormat;
     if (sample.completed) {
       clearInterval(this.timer);
       this.playing = false;
@@ -145,6 +163,38 @@ export class MpvControlPlayer {
 
   videoHeight(): number {
     return this.height;
+  }
+
+  videoWidth(): number {
+    return this.widthPx;
+  }
+
+  cacheDuration(): number {
+    return this.cacheSec;
+  }
+
+  downloadSpeed(): number {
+    return this.speedBps;
+  }
+
+  videoBitrate(): number {
+    return this.bitrateBps;
+  }
+
+  fps(): number {
+    return this.fpsValue;
+  }
+
+  droppedFrames(): number {
+    return this.droppedCount;
+  }
+
+  decoder(): string {
+    return this.decoderName;
+  }
+
+  videoFormat(): string {
+    return this.formatName;
   }
 
   currentTime(): number {

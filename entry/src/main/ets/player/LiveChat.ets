@@ -182,15 +182,19 @@ export function fetchLiveChat(continuation: string): string {
       continuation: continuation || reload, reloadContinuation: reload, timeoutMs: timeoutMs });
   };
   const seq = window.qtubeLiveChatSeq = (window.qtubeLiveChatSeq || 0) + 1;
+  const abort = typeof AbortController === 'function' ? new AbortController() : null;
+  const abortTimer = abort ? setTimeout(() => { try { abort.abort(); } catch (_) {} }, 10000) : 0;
   fetch('/youtubei/v1/live_chat/get_live_chat?key=' + encodeURIComponent(key) +
       '&prettyPrint=false', {
     method: 'POST',
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ context: context, continuation: ${JSON.stringify(continuation)} })
+    body: JSON.stringify({ context: context, continuation: ${JSON.stringify(continuation)} }),
+    signal: abort ? abort.signal : undefined
   }).then(response => response.text())
     .then(raw => { if (window.qtubeLiveChatSeq === seq) done(compute(raw)); })
-    .catch(() => { if (window.qtubeLiveChatSeq === seq) done('unavailable'); });
+    .catch(() => { if (window.qtubeLiveChatSeq === seq) done('unavailable'); })
+    .finally(() => { if (abortTimer) clearTimeout(abortTimer); });
   return 'kicked';
 })()`;
 }
@@ -284,7 +288,11 @@ export function decodeLiveChatToken(raw: string): string {
 
 export function decodeLiveViewerCount(raw: string): string {
   const text = decodeJsString(raw).trim();
-  return /[0-9]/.test(text) ? text : '';
+  if (!/[0-9]/.test(text)) {
+    return '';
+  }
+  const match = text.match(/[0-9][0-9,.\u00A0 ]*[0-9KMB万萬亿億]?/);
+  return match ? match[0].trim() : text;
 }
 
 export function decodeLiveChatResult(raw: string): LiveChatPage | undefined {

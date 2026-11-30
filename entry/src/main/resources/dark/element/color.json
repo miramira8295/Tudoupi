@@ -29,6 +29,10 @@
       "value": "#38FFFFFF"
     },
     {
+      "name": "tab_material",
+      "value": "#00101010"
+    },
+    {
       "name": "popup_material",
       "value": "#F0272727"
     },

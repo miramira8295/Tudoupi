@@ -1,6 +1,6 @@
 import { socket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog } from '../utils/AppHilog';
 
 const LOG_DOMAIN = 0xFF00;
 const LOG_TAG = 'QtubeProxy';

@@ -3,7 +3,7 @@ import { webview } from '@kit.ArkWeb';
 import { SymbolGlyphModifier, uiMaterial, window } from '@kit.ArkUI';
 import { bundleManager, common, ConfigurationConstant, Want } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog, clearAppHilog, exportAppHilog, readAppHilog } from '../utils/AppHilog';
 import { http } from '@kit.NetworkKit';
 import { pasteboard, BusinessError } from '@kit.BasicServicesKit';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
@@ -89,6 +89,7 @@ const LOGIN_URL = 'https://accounts.google.com/ServiceLogin?service=youtube&uile
 const DOWNLOADS_ROUTE = 'downloads';
 const HISTORY_ROUTE = 'history';
 const SEARCH_ROUTE = 'search';
+const LOGS_ROUTE = 'logs';
 const OSS_ROUTE = 'open-source';
 const GITHUB_REPO_URL = 'https://github.com/mychinaboy/Tudoupi';
 
@@ -200,6 +201,10 @@ struct Index {
   @State llmTesting: boolean = false;
   @State llmMessage: string = '';
   private llmTestGeneration: number = 0;
+  @State logLines: string[] = [];
+  @State logKeyword: string = '';
+  @State logLevel: string = 'all';
+  private rawLogLines: string[] = [];
   @StorageLink('networkProxyStatus') proxyStatus: NetworkProxyStatus = new NetworkProxyStatus();
   private proxyTestGeneration: number = 0;
   private browseTitles: Map<string, string> = new Map();
@@ -246,14 +251,17 @@ struct Index {
   };
   private tabs: TabsController = new TabsController();
   private homeScroller: Scroller = new Scroller();
+  private chipsScroller: Scroller = new Scroller();
+  private chipWidths: Map<string, number> = new Map<string, number>();
+  private chipsRowWidth: number = 0;
   private lastHomeTap: number = 0;
   private appearance?: preferences.Preferences;
   private appearanceRoutes: NavPathStack = new NavPathStack();
   private chipTimer: number = -1;
   private tabMaterial: uiMaterial.ImmersiveMaterial = new uiMaterial.ImmersiveMaterial({
     style: uiMaterial.ImmersiveStyle.ULTRA_THIN,
-    materialColor: Color.Transparent,
-    applyShadow: false,
+    materialColor: $r('app.color.tab_material'),
+    applyShadow: true,
     interactive: true,
     lightEffect: { color: Color.White }
   });
@@ -1283,6 +1291,41 @@ struct Index {
     }
   }
 
+  private swipeHomeFeed(offsetX: number, offsetY: number): void {
+    if (this.chips.length < 2 || Math.abs(offsetX) < 60 || Math.abs(offsetX) <= Math.abs(offsetY)) {
+      return;
+    }
+    let index = 0;
+    for (let i = 0; i < this.chips.length; i++) {
+      if (this.chips[i].label === this.selectedChip) {
+        index = i;
+        break;
+      }
+    }
+    const nextIndex = offsetX < 0
+      ? Math.min(this.chips.length - 1, index + 1)
+      : Math.max(0, index - 1);
+    if (nextIndex === index) {
+      return;
+    }
+    this.pickChip(this.chips[nextIndex].label);
+    this.scrollChipsToVisible(nextIndex);
+  }
+
+  private scrollChipsToVisible(index: number): void {
+    if (index < 0 || index >= this.chips.length) {
+      return;
+    }
+    let leading = 14;
+    for (let i = 0; i < index; i++) {
+      leading += (this.chipWidths.get(this.chips[i].label) ?? 90) + 7;
+    }
+    const chipWidth = this.chipWidths.get(this.chips[index].label) ?? 90;
+    const target = leading + chipWidth / 2 - this.chipsRowWidth / 2;
+    this.chipsScroller.scrollTo({ xOffset: Math.max(0, target), yOffset: 0,
+      animation: { duration: 220, curve: Curve.EaseOut } });
+  }
+
   private resetHomeSource(): void {
     this.homeSourceKey = '';
     this.homePaging = false;
@@ -2218,6 +2261,11 @@ struct Index {
           }.width('100%').constraintSize({ maxWidth: 560 }).padding({ left: 16, right: 16, top: 12 })
         }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
       }.title(tr('开源项目', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+    } else if (name === LOGS_ROUTE) {
+      NavDestination() {
+        this.logsPanel()
+      }.title(tr('诊断日志', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        .onShown(() => this.loadDiagnosticLogs())
     }
   }
 
@@ -2271,6 +2319,153 @@ struct Index {
       .onClick(() => this.openBrowse(path, tr(title, this.uiLocale)))
   }
 
+  private loadDiagnosticLogs(): void {
+    const text = readAppHilog();
+    this.rawLogLines = text.length > 0 ? text.split('\n').filter((line: string) => line.length > 0) : [];
+    this.applyLogFilter();
+  }
+
+  private applyLogFilter(): void {
+    const keyword = this.logKeyword.trim().toLowerCase();
+    const matched: string[] = [];
+    for (const line of this.rawLogLines) {
+      if (this.logLevel === 'warn' && !line.includes(' W/')) {
+        continue;
+      }
+      if (this.logLevel === 'error' && !line.includes(' E/')) {
+        continue;
+      }
+      if (keyword.length > 0 && !line.toLowerCase().includes(keyword)) {
+        continue;
+      }
+      matched.push(line);
+    }
+    const capped = matched.length > 3000 ? matched.slice(matched.length - 3000) : matched.slice();
+    capped.reverse();
+    this.logLines = capped;
+  }
+
+  private clearDiagnosticLogs(): void {
+    clearAppHilog();
+    this.rawLogLines = [];
+    this.logLines = [];
+    this.getUIContext().getPromptAction().showToast({ message: tr('日志已清空', this.uiLocale) });
+  }
+
+  private async exportDiagnosticLogs(): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!context) {
+      return;
+    }
+    const srcPath = exportAppHilog(context);
+    const options = new picker.DocumentSaveOptions();
+    options.newFileNames = ['Tudoupi-v' + this.appVersion + '-logs.txt'];
+    const uris = await new picker.DocumentViewPicker().save(options).catch(() => [] as string[]);
+    if (!uris.length) {
+      return;
+    }
+    let src: fs.File | undefined;
+    try {
+      src = fs.openSync(srcPath, fs.OpenMode.READ_ONLY);
+      const dst = fs.openSync(uris[0], fs.OpenMode.READ_WRITE);
+      try {
+        fs.copyFileSync(src.fd, dst.fd);
+      } finally {
+        fs.closeSync(dst);
+      }
+      this.getUIContext().getPromptAction().showToast({ message: tr('日志已导出', this.uiLocale) });
+    } catch (_) {
+      this.getUIContext().getPromptAction().showToast({ message: tr('导出失败', this.uiLocale) });
+    } finally {
+      if (src) {
+        fs.closeSync(src);
+      }
+    }
+  }
+
+  private logLineColor(line: string): ResourceColor {
+    if (line.includes(' E/')) {
+      return '#D93025';
+    }
+    if (line.includes(' W/')) {
+      return '#B45309';
+    }
+    return INK;
+  }
+
+  @Builder
+  logsPanel() {
+    Column() {
+      Row({ space: 8 }) {
+        TextInput({ text: this.logKeyword, placeholder: tr('搜索日志', this.uiLocale) })
+          .height(40).fontSize(13).fontColor(INK).backgroundColor(LIGHT).borderRadius(13)
+          .padding({ left: 13, right: 13 }).layoutWeight(1)
+          .onChange((value: string) => {
+            this.logKeyword = value;
+            this.applyLogFilter();
+          })
+        Button(tr('刷新', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+          .height(40).fontSize(13).backgroundColor(this.accent).fontColor(SURFACE)
+          .onClick(() => this.loadDiagnosticLogs())
+      }.width('100%').padding({ left: 16, right: 16, top: 10 })
+      Row({ space: 6 }) {
+        Button(tr('全部', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+          .height(30).fontSize(12)
+          .fontColor(this.logLevel === 'all' ? SURFACE : INK)
+          .backgroundColor(this.logLevel === 'all' ? this.accent : LIGHT)
+          .onClick(() => {
+            this.logLevel = 'all';
+            this.applyLogFilter();
+          })
+        Button(tr('警告', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+          .height(30).fontSize(12)
+          .fontColor(this.logLevel === 'warn' ? SURFACE : INK)
+          .backgroundColor(this.logLevel === 'warn' ? this.accent : LIGHT)
+          .onClick(() => {
+            this.logLevel = 'warn';
+            this.applyLogFilter();
+          })
+        Button(tr('错误', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+          .height(30).fontSize(12)
+          .fontColor(this.logLevel === 'error' ? SURFACE : INK)
+          .backgroundColor(this.logLevel === 'error' ? this.accent : LIGHT)
+          .onClick(() => {
+            this.logLevel = 'error';
+            this.applyLogFilter();
+          })
+        Blank()
+        Button(tr('清空', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+          .height(30).fontSize(12).backgroundColor(LIGHT).fontColor(INK)
+          .onClick(() => this.clearDiagnosticLogs())
+        Button(tr('导出', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+          .height(30).fontSize(12).backgroundColor(LIGHT).fontColor(INK)
+          .onClick(() => {
+            this.exportDiagnosticLogs();
+          })
+      }.width('100%').padding({ left: 16, right: 16, top: 8 })
+      Text(this.logLines.length.toString() + ' ' + tr('条记录', this.uiLocale))
+        .fontSize(11).fontColor(MUTED).width('100%')
+        .padding({ left: 18, top: 8, bottom: 4 })
+      Divider().strokeWidth(0.5).color($r('app.color.page_rule'))
+      if (this.logLines.length > 0) {
+        List() {
+          ForEach(this.logLines, (line: string, index: number) => {
+            ListItem() {
+              Text(line).fontSize(11).fontColor(this.logLineColor(line)).width('100%')
+                .fontFamily('monospace').textOverflow({ overflow: TextOverflow.None })
+                .padding({ left: 16, right: 16, top: 3, bottom: 3 })
+            }
+          }, (line: string, index: number) => index.toString() + '-' + line.slice(0, 48))
+        }.width('100%').layoutWeight(1).scrollBar(BarState.Auto)
+          .divider({ strokeWidth: 0.4, color: $r('app.color.page_rule'), startMargin: 16, endMargin: 16 })
+      } else {
+        Column({ space: 10 }) {
+          Text(tr('暂无日志', this.uiLocale)).fontSize(14).fontColor(MUTED)
+        }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
+      }
+    }.width('100%').height('100%')
+  }
+
   @Builder
   mineSettings() {
     Column({ space: 8 }) {
@@ -2309,6 +2504,12 @@ struct Index {
           $r('app.media.settings_network'), $r('app.color.settings_badge_network'), NETWORK_ROUTE)
       }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
         .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+      Text(tr('诊断', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12, top: 5 })
+      Column() {
+        this.mineSettingRow(tr('诊断日志', this.uiLocale), '',
+          $r('app.media.settings_network'), $r('app.color.settings_badge_network'), LOGS_ROUTE)
+      }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
+        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
       Text(tr('应用信息', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12, top: 5 })
       Column() {
         this.mineSettingRow('关于', this.appVersion, $r('app.media.settings_information'),
@@ -2337,7 +2538,7 @@ struct Index {
   @Builder
   filters() {
     if (this.chips.length > 0) {
-      Scroll() {
+      Scroll(this.chipsScroller) {
         Row({ space: 7 }) {
           ForEach(this.chips, (chip: FeedChip) => {
             Button(chip.label, { type: ButtonType.Capsule }).height(34).fontSize(14)
@@ -2345,9 +2546,15 @@ struct Index {
               .fontColor(this.selectedChip === chip.label ? SURFACE : INK)
               .backgroundColor(this.selectedChip === chip.label ? this.accent : LIGHT)
               .onClick(() => this.pickChip(chip.label))
+              .onAreaChange((_oldArea: Area, newArea: Area) => {
+                this.chipWidths.set(chip.label, Number(newArea.width));
+              })
           }, (chip: FeedChip) => chip.label)
         }.padding({ left: 14, right: 14 })
       }.width('100%').height(46).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+        .onAreaChange((_oldArea: Area, newArea: Area) => {
+          this.chipsRowWidth = Number(newArea.width);
+        })
     } else if (this.publicFallback) {
       Text(tr('YouTube 官方频道', this.uiLocale)).fontSize(13).fontColor(MUTED).width('100%')
         .padding({ left: 16, right: 16, bottom: 10 })
@@ -2446,6 +2653,8 @@ struct Index {
           .hitTestBehavior(HitTestMode.Transparent)
       }
     }.width('100%').height('100%')
+      .gesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 8 })
+        .onActionEnd((event: GestureEvent) => this.swipeHomeFeed(event.offsetX, event.offsetY)))
   }
 
   private tabStyle(icon: Resource, selectedIcon: Resource, label: string, height: number, accent: string): BottomTabBarStyle {

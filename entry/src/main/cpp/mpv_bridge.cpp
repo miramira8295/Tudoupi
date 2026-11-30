@@ -67,6 +67,13 @@ struct Player {
     int64_t height = 0;
     int64_t width = 0;
     int64_t displayHeight = 0;
+    double cacheDuration = 0;
+    int64_t downloadSpeed = 0;
+    int64_t videoBitrate = 0;
+    double fps = 0;
+    int64_t videoWidth = 0;
+    std::string decoder;
+    std::string videoFormat;
 };
 std::map<int32_t, Player> players;
 int32_t nextPlayer = 0;
@@ -186,6 +193,12 @@ napi_value Create(napi_env env, napi_callback_info info)
     mpv.observe(handle, 6, "height", MPV_FORMAT_INT64);
     mpv.observe(handle, 7, "dwidth", MPV_FORMAT_INT64);
     mpv.observe(handle, 8, "dheight", MPV_FORMAT_INT64);
+    mpv.observe(handle, 9, "cache-speed", MPV_FORMAT_INT64);
+    mpv.observe(handle, 10, "demuxer-cache-duration", MPV_FORMAT_DOUBLE);
+    mpv.observe(handle, 11, "video-bitrate", MPV_FORMAT_INT64);
+    mpv.observe(handle, 12, "container-fps", MPV_FORMAT_DOUBLE);
+    mpv.observe(handle, 13, "video-format", MPV_FORMAT_STRING);
+    mpv.observe(handle, 14, "width", MPV_FORMAT_INT64);
     const char* command[] = {"loadfile", url.c_str(), "replace", nullptr};
     const int queued = mpv.command(handle, 1, command);
     if (queued < 0) {
@@ -212,7 +225,7 @@ void ReadProperty(Player& player, const mpv_event_property* property, uint64_t i
         player.droppedFrames = *static_cast<int64_t*>(property->data);
     } else if (id == 5 && property->format == MPV_FORMAT_STRING) {
         const auto* mode = *static_cast<char**>(property->data);
-        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Decoder %{public}s", mode ? mode : "unknown");
+        player.decoder = mode ? mode : "";
     } else if (id == 6 && property->format == MPV_FORMAT_INT64) {
         player.height = *static_cast<int64_t*>(property->data);
         OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Video height %{public}lld px",
@@ -221,6 +234,19 @@ void ReadProperty(Player& player, const mpv_event_property* property, uint64_t i
         player.width = *static_cast<int64_t*>(property->data);
     } else if (id == 8 && property->format == MPV_FORMAT_INT64) {
         player.displayHeight = *static_cast<int64_t*>(property->data);
+    } else if (id == 9 && property->format == MPV_FORMAT_INT64) {
+        player.downloadSpeed = *static_cast<int64_t*>(property->data);
+    } else if (id == 10 && property->format == MPV_FORMAT_DOUBLE) {
+        player.cacheDuration = std::max(0.0, *static_cast<double*>(property->data));
+    } else if (id == 11 && property->format == MPV_FORMAT_INT64) {
+        player.videoBitrate = *static_cast<int64_t*>(property->data);
+    } else if (id == 12 && property->format == MPV_FORMAT_DOUBLE) {
+        player.fps = *static_cast<double*>(property->data);
+    } else if (id == 13 && property->format == MPV_FORMAT_STRING) {
+        const auto* format = *static_cast<char**>(property->data);
+        player.videoFormat = format ? format : "";
+    } else if (id == 14 && property->format == MPV_FORMAT_INT64) {
+        player.videoWidth = *static_cast<int64_t*>(property->data);
     }
 }
 
@@ -264,11 +290,22 @@ napi_value Poll(napi_env env, napi_callback_info info)
     napi_set_named_property(env, result, "paused", Boolean(env, player.paused));
     napi_set_named_property(env, result, "buffering", Boolean(env, player.buffering));
     napi_set_named_property(env, result, "completed", Boolean(env, player.completed));
-    napi_set_named_property(env, result, "droppedFrames", Number(env, player.droppedFrames));
-    napi_set_named_property(env, result, "height", Number(env, player.height));
+    napi_set_named_property(env, result, "droppedFrames", Number(env, static_cast<double>(player.droppedFrames)));
+    napi_set_named_property(env, result, "height", Number(env, static_cast<double>(player.height)));
     const double aspect = player.displayHeight > 0 ? static_cast<double>(player.width) / player.displayHeight : 0;
     napi_set_named_property(env, result, "aspect", Number(env, aspect));
     napi_set_named_property(env, result, "error", Number(env, player.error));
+    napi_set_named_property(env, result, "cacheDuration", Number(env, player.cacheDuration));
+    napi_set_named_property(env, result, "downloadSpeed", Number(env, static_cast<double>(player.downloadSpeed)));
+    napi_set_named_property(env, result, "videoBitrate", Number(env, static_cast<double>(player.videoBitrate)));
+    napi_set_named_property(env, result, "fps", Number(env, player.fps));
+    napi_set_named_property(env, result, "videoWidth", Number(env, static_cast<double>(player.videoWidth)));
+    napi_value decoder = nullptr;
+    napi_create_string_utf8(env, player.decoder.c_str(), NAPI_AUTO_LENGTH, &decoder);
+    napi_set_named_property(env, result, "decoder", decoder);
+    napi_value videoFormat = nullptr;
+    napi_create_string_utf8(env, player.videoFormat.c_str(), NAPI_AUTO_LENGTH, &videoFormat);
+    napi_set_named_property(env, result, "videoFormat", videoFormat);
     return result;
 }
 

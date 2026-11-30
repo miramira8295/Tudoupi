@@ -12,7 +12,7 @@
 
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog } from '../utils/AppHilog';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { ProxyHttp } from '../network/ProxyHttp';
 import { SubtitleLlmConfig } from './SubtitleLlmConfig';

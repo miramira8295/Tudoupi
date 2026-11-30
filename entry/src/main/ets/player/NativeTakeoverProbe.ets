@@ -1,6 +1,6 @@
 import { webview } from '@kit.ArkWeb';
 import { media } from '@kit.MediaKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog } from '../utils/AppHilog';
 import { image } from '@kit.ImageKit';
 import { common } from '@kit.AbilityKit';
 import { BackgroundPlayback } from './BackgroundPlayback';

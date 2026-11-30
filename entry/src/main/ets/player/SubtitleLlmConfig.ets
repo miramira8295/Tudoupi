@@ -6,7 +6,7 @@
 
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog } from '../utils/AppHilog';
 
 const KEY_BASE_URL = 'cfg_subtitle_llm_base_url';
 const KEY_MODEL = 'cfg_subtitle_llm_model';

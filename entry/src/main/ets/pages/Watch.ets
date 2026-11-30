@@ -10,7 +10,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { PiPWindow, uiMaterial, window } from '@kit.ArkUI';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { systemShare } from '@kit.ShareKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog } from '../utils/AppHilog';
 import { FRAGMENT_FIXTURE, FRAGMENT_SOURCE, FRAGMENT_VIDEO_ID, NativeControlPlayer,
   probeNativeTakeover } from '../player/NativeTakeoverProbe';
 import { ProxyHttp } from '../network/ProxyHttp';
@@ -20,6 +20,7 @@ import { PlaybackProgress } from '../player/PlaybackProgress';
 import { WatchHistory } from '../player/WatchHistory';
 import { DEFAULT_QUALITY, SettingChoice, STREAM_QUALITIES, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { MpvControlPlayer } from '../player/MpvControlPlayer';
+import { StoryboardThumbnails } from '../player/StoryboardThumbnails';
 import { findActiveSubtitleText, parseJson3Subtitles, SubtitleCue } from '../player/SubtitleParser';
 import { buildYoutubeCookie, fetchSubtitleTracks, fetchTrackCues, pickSubtitleTrack, pickOriginalTrack, SubtitleTrack, subtitleTrackLabel } from '../player/SubtitleTracks';
 import { translateSubtitleCues } from '../player/SubtitleTranslator';
@@ -166,6 +167,25 @@ export struct WatchPage {
   @State duration: number = 0;
   @State dragging: boolean = false;
   @State seekPreview: number = 0;
+  @State statsVisible: boolean = false;
+  @State seekThumbnail: image.PixelMap | undefined = undefined;
+  private storyboard?: StoryboardThumbnails;
+  private storyboardVideoId: string = '';
+  private seekThumbSeq: number = 0;
+  private seekThumbBusy: boolean = false;
+  @State statsDownloadSpeed: number = 0;
+  @State statsCacheDuration: number = 0;
+  @State statsVideoBitrate: number = 0;
+  @State statsFps: number = 0;
+  @State statsDroppedFrames: number = 0;
+  @State statsResolution: string = '';
+  @State statsDecoder: string = '';
+  @State bufferedAhead: number = 0;
+  private statsTimer: number = -1;
+  private progressTrackWidth: number = 0;
+  private progressDragOrigin: number = 0;
+  private progressDragStartX: number = 0;
+  private progressDragFine: boolean = false;
   @State usingDirectPlayer: boolean = false;
   @State fullscreen: boolean = false;
   @State videoControlsVisible: boolean = false;
@@ -503,6 +523,10 @@ export struct WatchPage {
     this.resetCommentTranslations();
     clearTimeout(this.controlsTimer);
     clearTimeout(this.playerTapTimer);
+    this.stopStatsPolling();
+    this.storyboard?.clear();
+    this.storyboard = undefined;
+    this.seekThumbnail = undefined;
     this.stopSubtitleTimer();
   }
 
@@ -599,6 +623,11 @@ export struct WatchPage {
   private showDetails(details: WatchDetails): void {
     this.title = details.title || this.title;
     this.scheduleTitleTranslation();
+    if (details.storyboard && this.params?.id && this.storyboardVideoId !== this.params.id) {
+      this.storyboard?.clear();
+      this.storyboard = new StoryboardThumbnails(details.storyboard);
+      this.storyboardVideoId = this.params.id;
+    }
     this.channel = details.channel;
     if (details.channelPath && isNativeBrowsePath(details.channelPath)) {
       this.channelPath = details.channelPath;
@@ -737,6 +766,7 @@ export struct WatchPage {
       return;
     }
     this.liveReconnects++;
+    this.liveFailures = 0;
     const wait = Math.min(4000 * this.liveReconnects, 12000);
     hilog.warn(0x0, TAG, 'Live chat reconnecting, round %{public}d/3 in %{public}d ms',
       this.liveReconnects, wait);
@@ -788,7 +818,7 @@ export struct WatchPage {
     }
     let wait = 2000;
     try {
-      const raw = await this.awaitDetailsScript(fetchLiveChat(continuation), 'qtubeLiveChatResult', 40);
+      const raw = await this.awaitDetailsScript(fetchLiveChat(continuation), 'qtubeLiveChatResult', 60);
       if (generation !== this.liveChatGeneration) {
         return;
       }
@@ -823,6 +853,7 @@ export struct WatchPage {
       }
     } catch (_) {
       this.liveFailures++;
+      hilog.warn(0x0, TAG, 'Live poll await failed, failures=%{public}d', this.liveFailures);
     }
     if (generation !== this.liveChatGeneration) {
       return;
@@ -2438,22 +2469,6 @@ export struct WatchPage {
     }
   }
 
-  private seek(value: number, mode: SliderChangeMode): void {
-    if (!this.playerReady || !Number.isFinite(value) || this.duration <= 0) {
-      return;
-    }
-    this.seekPreview = Math.max(0, Math.min(value, this.duration));
-    if (mode === SliderChangeMode.Begin || mode === SliderChangeMode.Moving) {
-      this.dragging = true;
-      return;
-    }
-    if (mode === SliderChangeMode.Click && this.dragging) {
-      return;
-    }
-    this.dragging = false;
-    this.seekPlayback(this.seekPreview);
-  }
-
   private seekPlayback(value: number): void {
     if (!Number.isFinite(value) || this.duration <= 0 || (!this.playerReady && !this.restartingAudioForSeek)) {
       return;
@@ -2479,6 +2494,119 @@ export struct WatchPage {
     this.controlPlayer('window.videoLinkPlayer?.seek(' + target.toString() + ')');
   }
 
+  private nativeMpv(): MpvControlPlayer | undefined {
+    return this.nativeControl instanceof MpvControlPlayer ? this.nativeControl : undefined;
+  }
+
+  private toggleStatsPanel(): void {
+    this.statsVisible = !this.statsVisible;
+    this.showVideoControls();
+  }
+
+  private startStatsPolling(): void {
+    if (this.statsTimer >= 0) {
+      return;
+    }
+    this.statsTimer = setInterval(() => this.pollNativeStats(), 500);
+    this.pollNativeStats();
+  }
+
+  private stopStatsPolling(): void {
+    if (this.statsTimer >= 0) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = -1;
+    }
+  }
+
+  private pollNativeStats(): void {
+    const native = this.nativeMpv();
+    if (!native || !native.isActive()) {
+      this.stopStatsPolling();
+      return;
+    }
+    this.statsDownloadSpeed = native.downloadSpeed();
+    this.statsCacheDuration = native.cacheDuration();
+    this.statsVideoBitrate = native.videoBitrate();
+    this.statsFps = native.fps();
+    this.statsDroppedFrames = native.droppedFrames();
+    const width = native.videoWidth();
+    const height = native.videoHeight();
+    this.statsResolution = width > 0 && height > 0 ? width.toString() + ' × ' + height.toString() : '';
+    const format = native.videoFormat();
+    const decoder = native.decoder();
+    const parts: string[] = [];
+    if (format) {
+      parts.push(format);
+    }
+    if (decoder && decoder !== 'no') {
+      parts.push(decoder);
+    }
+    this.statsDecoder = parts.join(' / ');
+    this.bufferedAhead = native.cacheDuration();
+  }
+
+  private formatRate(bytesPerSecond: number): string {
+    if (bytesPerSecond >= 1024 * 1024) {
+      return (bytesPerSecond / 1024 / 1024).toFixed(2) + ' MB/s';
+    }
+    if (bytesPerSecond >= 1024) {
+      return (bytesPerSecond / 1024).toFixed(1) + ' KB/s';
+    }
+    return Math.round(bytesPerSecond) + ' B/s';
+  }
+
+  private formatBitrate(bitsPerSecond: number): string {
+    if (bitsPerSecond >= 1000000) {
+      return (bitsPerSecond / 1000000).toFixed(2) + ' Mbps';
+    }
+    if (bitsPerSecond >= 1000) {
+      return (bitsPerSecond / 1000).toFixed(0) + ' Kbps';
+    }
+    return Math.round(bitsPerSecond) + ' bps';
+  }
+
+  private playedBarPercent(): number {
+    const total = Math.max(1, this.duration);
+    const value = this.dragging ? this.seekPreview : this.playbackTime;
+    return Math.max(0, Math.min(100, value / total * 100));
+  }
+
+  private bufferBarPercent(): number {
+    const total = Math.max(1, this.duration);
+    const end = this.playbackTime + this.bufferedAhead;
+    return Math.max(this.playedBarPercent(), Math.min(100, end / total * 100));
+  }
+
+  private previewBubbleX(): number {
+    if (this.progressTrackWidth <= 0) {
+      return 0;
+    }
+    const raw = this.playedBarPercent() / 100 * this.progressTrackWidth;
+    return Math.max(30, Math.min(this.progressTrackWidth - 30, raw));
+  }
+
+  private async requestSeekThumbnail(): Promise<void> {
+    const storyboard = this.storyboard;
+    const videoId = this.params?.id;
+    if (!storyboard || !videoId || this.storyboardVideoId !== videoId ||
+      !this.dragging || this.seekThumbBusy) {
+      return;
+    }
+    this.seekThumbBusy = true;
+    const seconds = this.seekPreview;
+    const seq = ++this.seekThumbSeq;
+    try {
+      const pixel = await storyboard.thumbnail(seconds);
+      if (pixel && seq === this.seekThumbSeq && this.dragging) {
+        this.seekThumbnail = pixel;
+      }
+    } catch (_) {
+      // 预览图加载失败时继续使用当前图或占位。
+    } finally {
+      this.seekThumbBusy = false;
+    }
+  }
+
   private clockLabel(seconds: number): string {
     const whole = Math.max(0, Math.floor(seconds));
     const minutes = Math.floor(whole / 60);
@@ -2492,14 +2620,20 @@ export struct WatchPage {
       this.getUIContext().animateTo({ duration: 150 }, () => { this.videoControlsVisible = true; });
     }
     clearTimeout(this.controlsTimer);
+    if (this.nativeMpv()) {
+      this.startStatsPolling();
+    }
     if (this.initialVideo.shorts) {
       return;
     }
     this.controlsTimer = setTimeout(() => {
-      if (this.menu || this.dragging || (this.isPaused && !this.resuming)) {
+      if (this.menu || this.dragging || this.statsVisible || (this.isPaused && !this.resuming)) {
         this.showVideoControls();
       } else {
         this.getUIContext().animateTo({ duration: 180 }, () => { this.videoControlsVisible = false; });
+        if (!this.statsVisible) {
+          this.stopStatsPolling();
+        }
       }
     }, VIDEO_CONTROLS_TIMEOUT);
   }
@@ -3071,6 +3205,11 @@ export struct WatchPage {
           .height(42).width('100%').position({ x: 0, y: 25 }).backgroundColor(Color.Transparent)
           .transition(TransitionEffect.OPACITY)
           .onTouch(() => this.showVideoControls())
+      }
+      if (this.statsVisible && !this.minimized && !this.standby) {
+        Column() {
+          this.statsPanel()
+        }.position({ x: 12, y: 48 }).zIndex(4).hitTestBehavior(HitTestMode.Default)
       }
       if (!this.minimized && !this.officialControls && !this.usingDirectPlayer &&
         this.videoControlsVisible) {
@@ -3946,6 +4085,13 @@ export struct WatchPage {
         onStateChange: event => { if (!event.isVisible && this.menu === 'cc') { this.menu = ''; } }
       })
     }
+    if (this.nativeMpv()) {
+      Button(tr('统计', this.uiLocale), { type: ButtonType.Capsule }).height(40).padding({ left: 9, right: 9 }).fontSize(13)
+        .fontColor(SURFACE)
+        .backgroundColor(this.statsVisible ? this.accent : Color.Transparent)
+        .accessibilityText(this.statsVisible ? tr('关闭统计面板', this.uiLocale) : tr('打开统计面板', this.uiLocale))
+        .onClick(() => this.toggleStatsPanel())
+    }
     Button({ type: ButtonType.Circle }) {
       SymbolGlyph($r('sys.symbol.rectangle_on_rectangle')).fontSize(18).fontColor([SURFACE])
     }.width(40).height(40).backgroundColor(Color.Transparent)
@@ -3963,15 +4109,128 @@ export struct WatchPage {
   }
 
   @Builder
+  statsRow(label: string, value: string) {
+    Row({ space: 8 }) {
+      Text(label).fontSize(10).fontColor('#B3FFFFFF').constraintSize({ maxWidth: 66 })
+      Text(value).fontSize(10).fontColor(SURFACE).layoutWeight(1).maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }.width('100%')
+  }
+
+  @Builder
+  statsPanel() {
+    Column({ space: 3 }) {
+      Row({ space: 6 }) {
+        Text(tr('统计', this.uiLocale)).fontSize(10).fontColor('#B3FFFFFF').fontWeight(FontWeight.Bold)
+        Blank()
+        SymbolGlyph($r('sys.symbol.xmark')).fontSize(11).fontColor(['#B3FFFFFF'])
+          .onClick(() => {
+            this.statsVisible = false;
+          })
+      }.width('100%')
+      Divider().strokeWidth(0.5).color('#33FFFFFF').margin({ top: 1, bottom: 2 })
+      this.statsRow(tr('分辨率', this.uiLocale), this.statsResolution || '—')
+      this.statsRow(tr('帧率', this.uiLocale), this.statsFps > 0 ? this.statsFps.toFixed(2) + ' fps' : '—')
+      this.statsRow(tr('码率', this.uiLocale), this.statsVideoBitrate > 0 ? this.formatBitrate(this.statsVideoBitrate) : '—')
+      this.statsRow(tr('下载速率', this.uiLocale),
+        this.statsDownloadSpeed > 0 ? this.formatRate(this.statsDownloadSpeed) : '—')
+      this.statsRow(tr('缓冲', this.uiLocale), this.statsCacheDuration > 0 ? this.statsCacheDuration.toFixed(1) + ' s' : '—')
+      this.statsRow(tr('丢帧', this.uiLocale), this.statsDroppedFrames.toString())
+      this.statsRow(tr('解码', this.uiLocale), this.statsDecoder || '—')
+    }.alignItems(HorizontalAlign.Start)
+    .padding({ left: 10, right: 10, top: 7, bottom: 8 })
+    .backgroundColor('#99000000').borderRadius(10)
+    .width(172)
+    .accessibilityText(tr('播放统计', this.uiLocale))
+  }
+
+  @Builder
   playbackProgress() {
     Row({ space: 5 }) {
       Text(this.clockLabel(this.dragging ? this.seekPreview : this.playbackTime)).fontSize(11).fontColor(SURFACE).textShadow({ radius: 3, color: '#80000000', offsetY: 1 }).padding({ left: 3, right: 3 })
-      Slider({ value: this.dragging ? this.seekPreview : this.playbackTime, min: 0, max: Math.max(1, this.duration),
-        step: 1, style: SliderStyle.OutSet })
-        .layoutWeight(1).height(36).selectedColor(SURFACE).trackColor('#99505A67')
+      Stack({ alignContent: Alignment.Start }) {
+        Column().width('100%').height(this.dragging ? 5 : 3).borderRadius(2).backgroundColor('#99505A67')
+        Column().width(this.bufferBarPercent().toString() + '%').height(this.dragging ? 5 : 3)
+          .borderRadius(2).backgroundColor('#73FFFFFF')
+        Column().width(this.playedBarPercent().toString() + '%').height(this.dragging ? 5 : 3)
+          .borderRadius(2).backgroundColor(SURFACE)
+        Row() {
+          Blank()
+          Circle({ width: this.dragging ? 15 : 11, height: this.dragging ? 15 : 11 })
+            .fill(SURFACE).shadow({ radius: 4, color: '#66000000', offsetY: 1 })
+        }.width(this.playedBarPercent().toString() + '%').height('100%').alignItems(VerticalAlign.Center)
+        if (this.dragging) {
+          Column({ space: 3 }) {
+            if (this.seekThumbnail) {
+              Image(this.seekThumbnail).width(96).height(54).borderRadius(6)
+                .objectFit(ImageFit.Cover).interpolation(ImageInterpolation.Medium)
+            } else {
+              Column().width(96).height(54).borderRadius(6).backgroundColor('#66000000')
+            }
+            Text(this.clockLabel(this.seekPreview)).fontSize(11).fontColor(SURFACE)
+              .padding({ left: 7, right: 7, top: 1, bottom: 1 })
+              .backgroundColor('#B3000000').borderRadius(6)
+          }.alignItems(HorizontalAlign.Center)
+          .position({ x: this.previewBubbleX(), y: -6 })
+          .markAnchor({ x: '50%', y: '100%' })
+        }
+      }.layoutWeight(1).height('100%')
         .enabled(this.playerReady && this.duration > 0)
-        .sliderInteractionMode(SliderInteraction.SLIDE_AND_CLICK_UP)
-        .accessibilityText(tr('播放进度', this.uiLocale)).onChange((value, mode) => this.seek(value, mode))
+        .accessibilityText(tr('播放进度', this.uiLocale))
+        .onAreaChange((_oldArea: Area, area: Area) => {
+          this.progressTrackWidth = Number(area.width);
+        })
+        .onClick((event: ClickEvent) => {
+          if (!this.playerReady || this.duration <= 0 || this.progressTrackWidth <= 0) {
+            return;
+          }
+          const value = Math.max(0, Math.min(this.duration,
+            event.x / this.progressTrackWidth * this.duration));
+          this.seekPreview = value;
+          this.seekPlayback(value);
+        })
+        .gesture(PanGesture({ fingers: 1, distance: 3 })
+          .onActionStart((event: GestureEvent) => {
+            if (!this.playerReady || this.duration <= 0) {
+              return;
+            }
+            this.dragging = true;
+            this.progressDragFine = false;
+            this.progressDragOrigin = this.playbackTime;
+            this.progressDragStartX = 0;
+            this.seekPreview = this.playbackTime;
+            this.showVideoControls();
+            this.requestSeekThumbnail();
+          })
+          .onActionUpdate((event: GestureEvent) => {
+            if (!this.dragging || this.duration <= 0) {
+              return;
+            }
+            if (!this.progressDragFine && event.offsetY > 50) {
+              this.progressDragFine = true;
+              this.progressDragOrigin = this.seekPreview;
+              this.progressDragStartX = event.offsetX;
+            }
+            const dx = event.offsetX - this.progressDragStartX;
+            const scale = this.progressDragFine ? 0.2 : 1;
+            const rate = this.duration / Math.max(1, this.progressTrackWidth) * scale;
+            this.seekPreview = Math.max(0, Math.min(this.duration, this.progressDragOrigin + dx * rate));
+            this.requestSeekThumbnail();
+          })
+          .onActionEnd(() => {
+            if (!this.dragging) {
+              return;
+            }
+            this.dragging = false;
+            this.seekPlayback(this.seekPreview);
+          })
+          .onActionCancel(() => {
+            if (!this.dragging) {
+              return;
+            }
+            this.dragging = false;
+            this.seekPlayback(this.seekPreview);
+          }))
       Text(this.duration > 0 ? this.clockLabel(this.duration) : '—')
         .fontSize(11).fontColor(SURFACE).textShadow({ radius: 3, color: '#80000000', offsetY: 1 }).padding({ left: 3, right: 3 })
     }.width('100%').height(36).padding({ left: 14, right: 14 })

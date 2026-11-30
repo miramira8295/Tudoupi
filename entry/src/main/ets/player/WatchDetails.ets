@@ -31,6 +31,7 @@ export interface WatchDetails {
   commentCount: string;
   commentNotice: string;
   comments: WebComment[];
+  storyboard: string;
 }
 
 const WATCH_DOM = `
@@ -144,6 +145,7 @@ export function readWatchDetails(id: string): string {
     const ownerImage = [...(owner?.querySelectorAll('img') || [])].map(avatar).find(Boolean) || publishedAvatar;
     return JSON.stringify({
       title,
+      storyboard: window.ytInitialPlayerResponse?.storyboards?.playerStoryboardSpecRenderer?.spec || '',
       videoAspect: video?.videoWidth && video?.videoHeight ? video.videoWidth / video.videoHeight : 0,
       related,
       channelAvatar: ownerImage,

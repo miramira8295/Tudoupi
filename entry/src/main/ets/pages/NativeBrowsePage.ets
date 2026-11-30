@@ -1,7 +1,7 @@
 import { tr } from '../i18n/UiLanguage';
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog } from '../utils/AppHilog';
 import { qtubeVideoCard } from '../components/VideoCard';
 import { HomeCache } from '../feed/HomeCache';
 import { HomeCard } from '../feed/HomeSnapshot';

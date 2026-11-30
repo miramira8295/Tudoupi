@@ -8,7 +8,7 @@
  */
 
 import { http } from '@kit.NetworkKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog } from '../utils/AppHilog';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { ProxyHttp } from '../network/ProxyHttp';
 import { youtubeLocalizedUrl } from './PlaybackPreferences';

@@ -8,6 +8,13 @@ export interface MpvSnapshot {
   height: number;
   aspect: number;
   error: number;
+  cacheDuration: number;
+  downloadSpeed: number;
+  videoBitrate: number;
+  fps: number;
+  videoWidth: number;
+  decoder: string;
+  videoFormat: string;
 }
 export const create: (url: string, surfaceId: string, autoplay: boolean, offset: number, width: number, height: number) => number;
 export const poll: (id: number) => MpvSnapshot;

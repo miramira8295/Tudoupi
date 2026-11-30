@@ -1,13 +1,14 @@
 import { webview } from '@kit.ArkWeb';
 import { UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog, initAppHilog } from './utils/AppHilog';
 import { updateSystemUiLanguage } from './i18n/UiLanguage';
 import { NetworkProxyConfig } from './network/NetworkProxyConfig';
 import { SubtitleLlmConfig } from './player/SubtitleLlmConfig';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want): void {
+    initAppHilog(this.context);
     const source = want.parameters?.qtubeMseSource;
     const explicitProbe = this.context.applicationInfo.debug &&
       (source === 'youtube' || source === 'fixture' || source === 'rolling' || source === 'audio');

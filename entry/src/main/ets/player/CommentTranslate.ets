@@ -1,5 +1,5 @@
 import { http } from '@kit.NetworkKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog } from '../utils/AppHilog';
 import { ProxyHttp } from '../network/ProxyHttp';
 import { SubtitleLlmConfig } from './SubtitleLlmConfig';
 import { translateTextsWithLlm } from './SubtitleTranslator';
