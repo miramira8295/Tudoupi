@@ -6,7 +6,7 @@ import { webview } from '@kit.ArkWeb';
 import { image } from '@kit.ImageKit';
 import { http } from '@kit.NetworkKit';
 import { common, Want } from '@kit.AbilityKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { PiPWindow, uiMaterial, window } from '@kit.ArkUI';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { systemShare } from '@kit.ShareKit';
@@ -50,6 +50,9 @@ const COMMENT_LINE = $r('app.color.page_rule');
 const DETAIL_GLASS_BORDER = $r('app.color.glass_outline');
 const VIDEO_CONTROLS_TIMEOUT = 3500;
 const CAPTION_SIZES: number[] = [-1, 0, 1, 2, 3];
+const STATS_PANEL_WIDTH = 208;
+const STATS_PANEL_MARGIN = 4;
+const STATS_SPEED_SAMPLES_MAX = 60;
 
 /** 已抓取/已翻译字幕缓存：同一视频重进、开关字幕、重选轨时免重复抓取+翻译。 */
 const SUBTITLE_CACHE_LIMIT = 12;
@@ -180,6 +183,17 @@ export struct WatchPage {
   @State statsDroppedFrames: number = 0;
   @State statsResolution: string = '';
   @State statsDecoder: string = '';
+  @State statsPanelX: number = 12;
+  @State statsPanelY: number = 48;
+  @State statsPanelHeight: number = 0;
+  @State playerAreaWidth: number = 0;
+  @State playerAreaHeight: number = 0;
+  @State statsSpeedSamples: number[] = [];
+  private statsCanvasReady: boolean = false;
+  private statsCanvasContext: CanvasRenderingContext2D =
+    new CanvasRenderingContext2D(new RenderingContextSettings(true));
+  private statsDragOriginX: number = 0;
+  private statsDragOriginY: number = 0;
   @State bufferedAhead: number = 0;
   private statsTimer: number = -1;
   private progressTrackWidth: number = 0;
@@ -269,8 +283,11 @@ export struct WatchPage {
   private liveReconnects: number = 0;
   private liveViewersReadAt: number = 0;
   private liveChatScroller: Scroller = new Scroller();
+  private liveChatSenderController: webview.WebviewController = new webview.WebviewController();
+  @State liveChatSenderReady: boolean = false;
   @State titleTranslation: string = '';
   @State titleShowOriginal: boolean = false;
+  @StorageLink('qtubeAutoTranslate') @Watch('onAutoTranslateChanged') autoTranslate: boolean = true;
   private titleTranslationBusy: boolean = false;
   private titleTranslatedSource: string = '';
   private translationQueue: WebComment[] = [];
@@ -441,6 +458,7 @@ export struct WatchPage {
       this.shortsWindowActive = false;
       this.shortsImmersive = false;
       this.stopLiveChat();
+      this.liveChatSenderReady = false;
       try {
         // 被切走的页面：静音并暂停网页播放器，避免与当前视频出声/抢带宽。
         this.controller.setAudioMuted(true);
@@ -784,11 +802,13 @@ export struct WatchPage {
    * 在隐藏 watch 页 WebView 里执行 kick 脚本（结果写入 window 变量），
    * 轮询取回该变量（runJavaScriptExt 不等待 Promise，必须走变量中转）。
    */
-  private async awaitDetailsScript(kick: string, token: string, iterations: number): Promise<string> {
-    await this.detailsController.runJavaScript(kick);
+  private async awaitDetailsScript(kick: string, token: string, iterations: number,
+    controller?: webview.WebviewController): Promise<string> {
+    const target = controller ?? this.detailsController;
+    await target.runJavaScript(kick);
     for (let i = 0; i < iterations; i++) {
       await new Promise<void>(resolve => { setTimeout(resolve, 200); });
-      const result = await this.detailsController.runJavaScriptExt('window.' + token);
+      const result = await target.runJavaScriptExt('window.' + token);
       if (result.getType() !== webview.JsMessageType.STRING) {
         continue;
       }
@@ -931,6 +951,7 @@ export struct WatchPage {
 
   private closeLiveChat(): void {
     this.liveChatOpen = false;
+    this.liveChatSenderReady = false;
     this.liveSendFeedback = '';
   }
 
@@ -974,10 +995,15 @@ export struct WatchPage {
     if (!message || this.liveSendBusy || !this.params?.id) {
       return;
     }
+    if (!this.liveChatSenderReady) {
+      this.liveSendFeedback = tr('聊天窗口加载中，请稍候', this.uiLocale);
+      return;
+    }
     this.liveSendBusy = true;
     this.liveSendFeedback = '';
     try {
-      const status = await this.awaitDetailsScript(sendLiveChatMessage(message), 'qtubeLiveSendResult', 60);
+      const status = await this.awaitDetailsScript(sendLiveChatMessage(message), 'qtubeLiveSendResult', 60,
+        this.liveChatSenderController);
       if (status === 'sent') {
         this.liveDraft = '';
         this.liveSendFeedback = tr('已发送', this.uiLocale);
@@ -1004,6 +1030,19 @@ export struct WatchPage {
     } catch (_) {
       // Comments remain available from the web source when local storage is unavailable.
     }
+  }
+
+  /** 设置里切换“自动翻译”开关：开启时恢复翻译，关闭时清空译文显示原文。 */
+  private onAutoTranslateChanged(): void {
+    if (!this.autoTranslate) {
+      this.titleTranslation = '';
+      this.titleShowOriginal = false;
+      this.titleTranslatedSource = '';
+      this.resetCommentTranslations();
+      return;
+    }
+    this.scheduleTitleTranslation();
+    this.syncCommentTranslations();
   }
 
   private onUiLocaleChanged(): void {
@@ -1058,6 +1097,9 @@ export struct WatchPage {
   }
 
   private scheduleCommentTranslations(list: WebComment[]): void {
+    if (!this.autoTranslate) {
+      return;
+    }
     let queued = false;
     for (const comment of list) {
       if (!comment.id || !comment.message.trim() || this.translatedCommentIds.has(comment.id) ||
@@ -1130,6 +1172,9 @@ export struct WatchPage {
 
   /** 视频标题自动翻译：与评论共用引擎调度（LLM 优先，gtx 兜底）。 */
   private scheduleTitleTranslation(): void {
+    if (!this.autoTranslate) {
+      return;
+    }
     const source = this.title.trim();
     if (!source || this.titleTranslationBusy || source === this.titleTranslatedSource) {
       return;
@@ -2543,6 +2588,95 @@ export struct WatchPage {
     }
     this.statsDecoder = parts.join(' / ');
     this.bufferedAhead = native.cacheDuration();
+    this.statsSpeedSamples.push(this.statsDownloadSpeed);
+    if (this.statsSpeedSamples.length > STATS_SPEED_SAMPLES_MAX) {
+      this.statsSpeedSamples.shift();
+    }
+    this.drawStatsGraph();
+  }
+
+  /** 把统计面板 X 坐标限制在播放器区域内。 */
+  private clampStatsPanelX(x: number): number {
+    const areaWidth = this.playerAreaWidth > 0 ? this.playerAreaWidth : this.availableWidth;
+    const max = Math.max(STATS_PANEL_MARGIN, areaWidth - STATS_PANEL_WIDTH - STATS_PANEL_MARGIN);
+    return Math.max(STATS_PANEL_MARGIN, Math.min(x, max));
+  }
+
+  /** 把统计面板 Y 坐标限制在播放器区域内。 */
+  private clampStatsPanelY(y: number): number {
+    const areaHeight = this.playerAreaHeight > 0 ? this.playerAreaHeight : this.availableHeight;
+    const panelHeight = this.statsPanelHeight > 0 ? this.statsPanelHeight : 140;
+    const max = Math.max(STATS_PANEL_MARGIN, areaHeight - panelHeight - STATS_PANEL_MARGIN);
+    return Math.max(STATS_PANEL_MARGIN, Math.min(y, max));
+  }
+
+  /** 下载速率迷你折线图：绿色曲线 + 半透明填充，随轮询滚动刷新。 */
+  private drawStatsGraph(): void {
+    if (!this.statsCanvasReady) {
+      return;
+    }
+    const ctx = this.statsCanvasContext;
+    const width = ctx.width;
+    const height = ctx.height;
+    ctx.clearRect(0, 0, width, height);
+    const samples = this.statsSpeedSamples;
+    if (samples.length < 2 || width <= 0 || height <= 0) {
+      return;
+    }
+    let peak = 0;
+    for (const sample of samples) {
+      if (sample > peak) {
+        peak = sample;
+      }
+    }
+    if (peak <= 0) {
+      peak = 1;
+    }
+    const stepX = width / (STATS_SPEED_SAMPLES_MAX - 1);
+    const startX = width - (samples.length - 1) * stepX;
+    const pointY = (sample: number): number => height - 2 - sample / peak * (height - 5);
+    ctx.beginPath();
+    ctx.moveTo(startX, pointY(samples[0]));
+    for (let i = 1; i < samples.length; i++) {
+      ctx.lineTo(startX + i * stepX, pointY(samples[i]));
+    }
+    ctx.strokeStyle = '#34A853';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.lineTo(startX + (samples.length - 1) * stepX, height);
+    ctx.lineTo(startX, height);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(52,168,83,0.15)';
+    ctx.fill();
+  }
+
+  /** 复制统计报告到剪贴板。 */
+  private copyStatsReport(): void {
+    const report: string[] = [
+      tr('播放器', this.uiLocale) + ': ' + (this.usesNativePlayback() ? 'mpv' : 'web'),
+      tr('视频 ID', this.uiLocale) + ': ' + (this.params?.id || '—'),
+      tr('进度', this.uiLocale) + ': ' + this.clockLabel(this.playbackTime) + ' / ' + this.clockLabel(this.duration),
+      tr('分辨率', this.uiLocale) + ': ' + (this.statsResolution || '—'),
+      tr('帧率', this.uiLocale) + ': ' + (this.statsFps > 0 ? this.statsFps.toFixed(2) + ' fps' : '—'),
+      tr('码率', this.uiLocale) + ': ' +
+        (this.statsVideoBitrate > 0 ? this.formatBitrate(this.statsVideoBitrate) : '—'),
+      tr('下载速率', this.uiLocale) + ': ' +
+        (this.statsDownloadSpeed > 0 ? this.formatRate(this.statsDownloadSpeed) : '—'),
+      tr('缓冲', this.uiLocale) + ': ' +
+        (this.statsCacheDuration > 0 ? this.statsCacheDuration.toFixed(1) + ' s' : '—'),
+      tr('丢帧', this.uiLocale) + ': ' + this.statsDroppedFrames.toString(),
+      tr('解码', this.uiLocale) + ': ' + (this.statsDecoder || '—'),
+    ];
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, report.join('\n'));
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        this.getUIContext().getPromptAction().showToast({
+          message: tr('已复制', this.uiLocale), duration: 1500
+        });
+      }).catch(() => {});
+    } catch (_) {
+      // 剪贴板不可用时静默失败。
+    }
   }
 
   private formatRate(bytesPerSecond: number): string {
@@ -3209,7 +3343,19 @@ export struct WatchPage {
       if (this.statsVisible && !this.minimized && !this.standby) {
         Column() {
           this.statsPanel()
-        }.position({ x: 12, y: 48 }).zIndex(4).hitTestBehavior(HitTestMode.Default)
+        }.position({ x: this.statsPanelX, y: this.statsPanelY }).zIndex(4).hitTestBehavior(HitTestMode.Default)
+          .onAreaChange((_oldArea: Area, area: Area) => {
+            this.statsPanelHeight = Number(area.height);
+          })
+          .gesture(PanGesture({ fingers: 1, distance: 2 })
+            .onActionStart(() => {
+              this.statsDragOriginX = this.statsPanelX;
+              this.statsDragOriginY = this.statsPanelY;
+            })
+            .onActionUpdate((event: GestureEvent) => {
+              this.statsPanelX = this.clampStatsPanelX(this.statsDragOriginX + event.offsetX);
+              this.statsPanelY = this.clampStatsPanelY(this.statsDragOriginY + event.offsetY);
+            }))
       }
       if (!this.minimized && !this.officialControls && !this.usingDirectPlayer &&
         this.videoControlsVisible) {
@@ -3269,6 +3415,10 @@ export struct WatchPage {
         maxHeight: this.fullscreen || this.minimized || this.initialVideo.shorts || !this.availableHeight ? undefined :
           Math.max(200, this.availableHeight * 0.58)
       }).backgroundColor(BACKGROUND)
+      .onAreaChange((_oldArea: Area, area: Area) => {
+        this.playerAreaWidth = Number(area.width);
+        this.playerAreaHeight = Number(area.height);
+      })
       .parallelGesture(PanGesture({ direction: PanDirection.Vertical, distance: this.initialVideo.shorts ? 6 : 18 })
         .onActionStart(event => {
           if (event && this.initialVideo.shorts && !this.standby && !this.minimized &&
@@ -4123,12 +4273,20 @@ export struct WatchPage {
       Row({ space: 6 }) {
         Text(tr('统计', this.uiLocale)).fontSize(10).fontColor('#B3FFFFFF').fontWeight(FontWeight.Bold)
         Blank()
+        SymbolGlyph($r('sys.symbol.doc_text_on_doc_text')).fontSize(11).fontColor(['#B3FFFFFF'])
+          .accessibilityText(tr('复制统计', this.uiLocale))
+          .onClick(() => this.copyStatsReport())
         SymbolGlyph($r('sys.symbol.xmark')).fontSize(11).fontColor(['#B3FFFFFF'])
+          .accessibilityText(tr('关闭统计面板', this.uiLocale))
           .onClick(() => {
             this.statsVisible = false;
           })
       }.width('100%')
       Divider().strokeWidth(0.5).color('#33FFFFFF').margin({ top: 1, bottom: 2 })
+      this.statsRow(tr('播放器', this.uiLocale), this.usesNativePlayback() ? 'mpv' : 'web')
+      this.statsRow(tr('视频 ID', this.uiLocale), this.params?.id || '—')
+      this.statsRow(tr('进度', this.uiLocale),
+        this.clockLabel(this.playbackTime) + ' / ' + this.clockLabel(this.duration))
       this.statsRow(tr('分辨率', this.uiLocale), this.statsResolution || '—')
       this.statsRow(tr('帧率', this.uiLocale), this.statsFps > 0 ? this.statsFps.toFixed(2) + ' fps' : '—')
       this.statsRow(tr('码率', this.uiLocale), this.statsVideoBitrate > 0 ? this.formatBitrate(this.statsVideoBitrate) : '—')
@@ -4137,10 +4295,17 @@ export struct WatchPage {
       this.statsRow(tr('缓冲', this.uiLocale), this.statsCacheDuration > 0 ? this.statsCacheDuration.toFixed(1) + ' s' : '—')
       this.statsRow(tr('丢帧', this.uiLocale), this.statsDroppedFrames.toString())
       this.statsRow(tr('解码', this.uiLocale), this.statsDecoder || '—')
+      Divider().strokeWidth(0.5).color('#33FFFFFF').margin({ top: 2, bottom: 2 })
+      Canvas(this.statsCanvasContext)
+        .width('100%').height(40)
+        .onReady(() => {
+          this.statsCanvasReady = true;
+          this.drawStatsGraph();
+        })
     }.alignItems(HorizontalAlign.Start)
     .padding({ left: 10, right: 10, top: 7, bottom: 8 })
     .backgroundColor('#99000000').borderRadius(10)
-    .width(172)
+    .width(STATS_PANEL_WIDTH)
     .accessibilityText(tr('播放统计', this.uiLocale))
   }
 
@@ -4313,7 +4478,8 @@ export struct WatchPage {
                 .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             }.height(42).padding({ left: 7, right: 10 }).borderRadius(21)
               .backgroundColor(Color.Transparent).systemMaterial(this.detailGlass)
-          }.constraintSize({ maxWidth: '100%' }).height(42).borderRadius(21)
+              .constraintSize({ maxWidth: '100%' })
+          }.flexShrink(1).height(42).borderRadius(21).clip(true)
             .border({ width: 1, color: DETAIL_GLASS_BORDER })
             .accessibilityText(tr('打开频道·', this.uiLocale) + this.channel).onClick(() => this.openChannel())
         }.layoutWeight(1)
@@ -4879,6 +5045,24 @@ export struct WatchPage {
             }
           })
           .width('100%').height('100%').opacity(0).hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no-hide-descendants')
+      }
+      if (this.liveChatOpen && this.params?.id && !this.params.localPath && !this.standby) {
+        // 隐藏的独立 live_chat 页：登录态下借助其输入框代发实时评论。
+        Web({ src: youtubeLocalizedUrl(EMBED_ORIGIN + '/live_chat?v=' + this.params.id),
+          controller: this.liveChatSenderController })
+          .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
+          .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(false)
+          .enableWebAVSession(false)
+          .onControllerAttached(() => {
+            this.liveChatSenderController.setAudioMuted(true);
+          })
+          .onPageEnd(event => {
+            if (event?.url.includes('/live_chat')) {
+              this.liveChatSenderReady = true;
+            }
+          })
+          .width(320).height(480).opacity(0).hitTestBehavior(HitTestMode.None)
           .accessibilityLevel('no-hide-descendants')
       }
       Column() {

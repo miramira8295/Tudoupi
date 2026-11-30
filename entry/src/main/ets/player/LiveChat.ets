@@ -217,7 +217,7 @@ export function readLiveViewerCount(): string {
 })()`;
 }
 
-/** 登录后在同源 live_chat iframe 输入框中代发消息（kick 脚本，结果写入 window 变量）。 */
+/** 在独立 live_chat 页面输入框中代发消息（kick 脚本，结果写入 window 变量）。 */
 export function sendLiveChatMessage(message: string): string {
   return `(() => {
   const token = 'qtubeLiveSendResult';
@@ -225,47 +225,58 @@ export function sendLiveChatMessage(message: string): string {
   const done = value => { window[token] = value; };
   const seq = window.qtubeLiveSendSeq = (window.qtubeLiveSendSeq || 0) + 1;
   const guard = value => { if (window.qtubeLiveSendSeq === seq) done(value); };
-  const cfg = window.ytcfg;
-  if (!cfg || !cfg.get || cfg.get('LOGGED_IN') !== true) { done('sign-in'); return 'kicked'; }
-  const frame = document.querySelector('ytd-live-chat-frame');
-  if (!frame) { done('unavailable'); return 'kicked'; }
-  const findIframe = () => frame.querySelector('iframe');
-  if (!findIframe()) frame.scrollIntoView({ block: 'center' });
-  const attemptInput = attempt => {
-    const iframe = findIframe();
-    const doc = iframe && iframe.contentDocument;
-    const input = doc && doc.querySelector('div#input[contenteditable="true"]');
+  const signInLink = document.querySelector('a[href*="accounts.google.com"]');
+  if (signInLink) { guard('sign-in'); return 'kicked'; }
+  const attemptSend = attempt => {
+    if (window.qtubeLiveSendSeq !== seq) return;
+    const input = document.querySelector('div#input[contenteditable="true"]');
     if (!input) {
       if (attempt >= 10) {
         guard('unavailable');
         return;
       }
-      if (attempt === 4) frame.scrollIntoView({ block: 'center' });
-      setTimeout(() => attemptInput(attempt + 1), 500);
+      setTimeout(() => attemptSend(attempt + 1), 500);
       return;
     }
     try {
       input.focus();
-      const selection = iframe.contentWindow && iframe.contentWindow.getSelection();
+      const selection = window.getSelection();
       if (selection) selection.selectAllChildren(input);
-      if (!doc.execCommand('insertText', false, ${JSON.stringify(message)})) {
+      if (!document.execCommand('insertText', false, ${JSON.stringify(message)})) {
         guard('unavailable');
         return;
       }
-      setTimeout(() => {
-        const send = doc.querySelector('#send-button button');
-        if (!send || send.disabled) {
-          guard('unavailable');
+      const clickSend = tryCount => {
+        if (window.qtubeLiveSendSeq !== seq) return;
+        const send = document.querySelector('#send-button button');
+        if (!send) {
+          if (tryCount >= 10) {
+            guard('unavailable');
+            return;
+          }
+          setTimeout(() => clickSend(tryCount + 1), 200);
+          return;
+        }
+        if (send.disabled) {
+          if (tryCount >= 10) {
+            guard('unavailable');
+            return;
+          }
+          setTimeout(() => clickSend(tryCount + 1), 200);
           return;
         }
         send.click();
-        guard('sent');
-      }, 200);
+        setTimeout(() => {
+          if (window.qtubeLiveSendSeq !== seq) return;
+          guard('sent');
+        }, 300);
+      };
+      setTimeout(() => clickSend(0), 200);
     } catch (_) {
       guard('unavailable');
     }
   };
-  attemptInput(0);
+  attemptSend(0);
   return 'kicked';
 })()`;
 }

@@ -36,6 +36,7 @@ class RollingLogStore {
   private previousPath: string = '';
   private bytes: number = 0;
   private pending: string[] = [];
+  private recording: boolean = false;
 
   init(context: common.Context): void {
     if (this.dir) {
@@ -60,7 +61,30 @@ class RollingLogStore {
     }
   }
 
+  startRecording(): void {
+    if (this.recording) {
+      return;
+    }
+    this.recording = true;
+    this.pending = [];
+    if (this.dir) {
+      // 轮转旧日志，保证本次记录会话从干净的 current.log 开始。
+      this.rotate();
+    }
+  }
+
+  stopRecording(): void {
+    this.recording = false;
+  }
+
+  isRecording(): boolean {
+    return this.recording;
+  }
+
   append(line: string): void {
+    if (!this.recording) {
+      return;
+    }
     if (!this.dir) {
       this.pending.push(line);
       if (this.pending.length > MAX_PENDING_LINES) {
@@ -160,6 +184,21 @@ export function readAppHilog(): string {
 /** 清空全部日志文件。 */
 export function clearAppHilog(): void {
   store.clear();
+}
+
+/** 开始记录本次会话日志（会先轮转旧日志）。 */
+export function startAppHilogRecording(): void {
+  store.startRecording();
+}
+
+/** 停止记录日志。 */
+export function stopAppHilogRecording(): void {
+  store.stopRecording();
+}
+
+/** 当前是否正在记录日志。 */
+export function isAppHilogRecording(): boolean {
+  return store.isRecording();
 }
 
 /** 把全部日志合并写入临时文件，返回路径供导出复制。 */

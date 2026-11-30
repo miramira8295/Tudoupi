@@ -13,14 +13,45 @@ const BROWSE_ORIGIN = 'https://www.youtube.com';
 const TEXT = $r('app.color.page_text');
 const MUTED = $r('app.color.page_secondary');
 
+/** 订阅/频道流懒加载行数据源：两卡一行，快照变化时整体刷新。 */
+class BrowseCardRowSource implements IDataSource {
+  private rows: HomeCard[][] = [];
+  private listeners: DataChangeListener[] = [];
+
+  totalCount(): number {
+    return this.rows.length;
+  }
+
+  getData(index: number): Object {
+    return this.rows[index] ?? [];
+  }
+
+  replaceAll(rows: HomeCard[][]): void {
+    this.rows = rows;
+    for (const listener of this.listeners) {
+      listener.onDataReloaded();
+    }
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (!this.listeners.includes(listener)) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    this.listeners = this.listeners.filter((item: DataChangeListener): boolean => item !== listener);
+  }
+}
+
 @Component
 export struct NativeBrowsePage {
   @StorageProp('qtubeUiLocale') uiLocale: string = 'zh-Hans';
   @Prop path: string;
-  @Prop section: string;
+  @Prop @Watch('onSectionChanged') section: string;
   @Prop bottomPadding: number = 16;
   @StorageProp('videoLinkAccent') accent: string = '#175EE8';
-  @State snapshot: BrowseSnapshot | undefined = undefined;
+  @State @Watch('onSnapshotChanged') snapshot: BrowseSnapshot | undefined = undefined;
   @State busy: boolean = true;
   @State message: string = '';
   @State channelPath: string = '';
@@ -34,6 +65,7 @@ export struct NativeBrowsePage {
   @Builder emptySettings() {}
   @BuilderParam mineSettings: () => void = this.emptySettings;
   private web: webview.WebviewController = new webview.WebviewController();
+  private cardRowSource: BrowseCardRowSource = new BrowseCardRowSource();
   private cache?: HomeCache;
   private timer: number = -1;
   private generation: number = 0;
@@ -51,6 +83,7 @@ export struct NativeBrowsePage {
         }
       }).catch(() => {});
     }
+    this.syncCardRows();
   }
 
   aboutToDisappear(): void {
@@ -216,6 +249,24 @@ export struct NativeBrowsePage {
     return result;
   }
 
+  private onSnapshotChanged(): void {
+    this.syncCardRows();
+  }
+
+  private onSectionChanged(): void {
+    this.syncCardRows();
+  }
+
+  /** 把快照卡片同步进懒加载数据源（「我的」页不展示卡片流）。 */
+  private syncCardRows(): void {
+    this.cardRowSource.replaceAll(this.section === 'mine' ? [] : this.rows());
+  }
+
+  /** 取回懒加载行数据（IDataSource 项统一为 Object，这里还原成卡片数组）。 */
+  private rowCards(item: Object): HomeCard[] {
+    return item as HomeCard[];
+  }
+
   @Builder
   linkButton(link: BrowseLink) {
     Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
@@ -345,48 +396,53 @@ export struct NativeBrowsePage {
         .width('100%').height('100%').opacity(0).hitTestBehavior(HitTestMode.None)
         .accessibilityLevel('no-hide-descendants')
       Refresh({ refreshing: $$this.refreshing }) {
-        Scroll() {
-          Column({ space: 13 }) {
-            this.profileHeader()
-            if (this.section === 'mine') {
-              this.mineSettings()
-            }
-            if (this.section !== 'mine') {
-              if (this.message) {
-                Row({ space: 8 }) {
-                  Text(this.message).fontSize(14).fontColor(MUTED)
-                  Button(tr('重试', this.uiLocale), { type: ButtonType.Capsule }).fontColor(this.accent).height(35)
-                    .backgroundColor($r('app.color.page_raised')).onClick(() => this.refresh())
-                }.width('100%')
+        List({ space: 13 }) {
+          ListItem() {
+            Column({ space: 13 }) {
+              this.profileHeader()
+              if (this.section === 'mine') {
+                this.mineSettings()
               }
-              if (this.busy && !this.snapshot) {
-                LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 30 })
-              } else if (!this.snapshot?.cards.length && !this.snapshot?.links.length &&
-                !this.snapshot?.signedIn && this.section === 'subscriptions' && !this.message) {
-                Text(tr('登录后查看你订阅的频道', this.uiLocale)).fontSize(14).fontColor(MUTED)
-                Button(tr('登录 YouTube', this.uiLocale), { type: ButtonType.Capsule }).height(39).fontColor(Color.White)
-                  .backgroundColor(this.accent).onClick(() => this.onSignIn())
-              } else if (!this.busy && this.snapshot && !this.snapshot.cards.length &&
-                !this.snapshot.links.length && !this.message) {
-                Text(this.section === 'search' ? tr('没有找到结果', this.uiLocale) : tr('暂无可显示的视频', this.uiLocale)).fontSize(14).fontColor(MUTED)
+              if (this.section !== 'mine') {
+                if (this.message) {
+                  Row({ space: 8 }) {
+                    Text(this.message).fontSize(14).fontColor(MUTED)
+                    Button(tr('重试', this.uiLocale), { type: ButtonType.Capsule }).fontColor(this.accent).height(35)
+                      .backgroundColor($r('app.color.page_raised')).onClick(() => this.refresh())
+                  }.width('100%')
+                }
+                if (this.busy && !this.snapshot) {
+                  LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 30 })
+                } else if (!this.snapshot?.cards.length && !this.snapshot?.links.length &&
+                  !this.snapshot?.signedIn && this.section === 'subscriptions' && !this.message) {
+                  Text(tr('登录后查看你订阅的频道', this.uiLocale)).fontSize(14).fontColor(MUTED)
+                  Button(tr('登录 YouTube', this.uiLocale), { type: ButtonType.Capsule }).height(39).fontColor(Color.White)
+                    .backgroundColor(this.accent).onClick(() => this.onSignIn())
+                } else if (!this.busy && this.snapshot && !this.snapshot.cards.length &&
+                  !this.snapshot.links.length && !this.message) {
+                  Text(this.section === 'search' ? tr('没有找到结果', this.uiLocale) : tr('暂无可显示的视频', this.uiLocale)).fontSize(14).fontColor(MUTED)
+                }
               }
-              ForEach(this.rows(), (cards: HomeCard[]) => {
-                Row({ space: 10 }) {
-                  ForEach(cards, (card: HomeCard) => {
-                    Column() { qtubeVideoCard(card, () => this.openCard(card), 16 / 9, this.uiLocale) }.layoutWeight(1)
-                  }, (card: HomeCard) => card.id)
-                  if (cards.length === 1) {
-                    Blank().layoutWeight(1)
-                  }
-                }.width('100%').alignItems(VerticalAlign.Top)
-              }, (cards: HomeCard[]) => cards.map(card => card.id).join('|'))
+            }.width('100%').alignItems(HorizontalAlign.Start)
+          }
+          LazyForEach(this.cardRowSource, (item: Object) => {
+            ListItem() {
+              Row({ space: 10 }) {
+                ForEach(this.rowCards(item), (card: HomeCard) => {
+                  Column() { qtubeVideoCard(card, () => this.openCard(card), 16 / 9, this.uiLocale) }.layoutWeight(1)
+                }, (card: HomeCard) => card.id)
+                if (this.rowCards(item).length === 1) {
+                  Blank().layoutWeight(1)
+                }
+              }.width('100%').alignItems(VerticalAlign.Top)
             }
-          }.width('100%').alignItems(HorizontalAlign.Start).padding({
-            top: 13, left: 14, right: 14, bottom: this.bottomPadding
-          })
-        }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off).onReachEnd(() => this.more())
-          .onDidScroll((_xOffset: number, yOffset: number, _scrollState: ScrollState) => {
-            this.onFeedScroll(yOffset);
+          }, (item: Object): string => this.rowCards(item).map((card: HomeCard): string => card.id).join('|'))
+        }.width('100%').height('100%').scrollBar(BarState.Off)
+          .cachedCount(4)
+          .padding({ top: 13, left: 14, right: 14, bottom: this.bottomPadding })
+          .onReachEnd(() => this.more())
+          .onDidScroll((scrollOffset: number, _scrollState: ScrollState) => {
+            this.onFeedScroll(scrollOffset);
           })
       }.width('100%').height('100%').onRefreshing(() => this.refresh(true))
     }.width('100%').height('100%').backgroundColor($r('app.color.page_surface'))

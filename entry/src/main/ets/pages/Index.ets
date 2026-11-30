@@ -3,7 +3,8 @@ import { webview } from '@kit.ArkWeb';
 import { SymbolGlyphModifier, uiMaterial, window } from '@kit.ArkUI';
 import { bundleManager, common, ConfigurationConstant, Want } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
-import { hilog, clearAppHilog, exportAppHilog, readAppHilog } from '../utils/AppHilog';
+import { hilog, clearAppHilog, exportAppHilog, readAppHilog, startAppHilogRecording,
+  stopAppHilogRecording } from '../utils/AppHilog';
 import { http } from '@kit.NetworkKit';
 import { pasteboard, BusinessError } from '@kit.BasicServicesKit';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
@@ -204,7 +205,9 @@ struct Index {
   @State logLines: string[] = [];
   @State logKeyword: string = '';
   @State logLevel: string = 'all';
+  @State logRecording: boolean = false;
   private rawLogLines: string[] = [];
+  @StorageLink('qtubeAutoTranslate') @Watch('onAutoTranslateSettingChanged') autoTranslate: boolean = true;
   @StorageLink('networkProxyStatus') proxyStatus: NetworkProxyStatus = new NetworkProxyStatus();
   private proxyTestGeneration: number = 0;
   private browseTitles: Map<string, string> = new Map();
@@ -345,6 +348,13 @@ struct Index {
         this.quality = quality;
       }
       this.resumeEnabled = resume !== false;
+      const autoTranslate = await this.appearance.get('autoTranslate', true);
+      this.autoTranslate = autoTranslate !== false;
+      const logRecording = await this.appearance.get('logRecording', false);
+      this.logRecording = logRecording === true;
+      if (this.logRecording) {
+        startAppHilogRecording();
+      }
       const stored = await this.appearance.get('accent', ACCENTS[0].value);
       if (typeof stored === 'string') {
         const current = LEGACY_ACCENTS.get(stored) ?? stored;
@@ -2119,6 +2129,16 @@ struct Index {
           Column({ space: 10 }) {
             Text(tr('字幕和评论的自动翻译优先使用下方 OpenAI 兼容端点（自备 API 密钥）；未配置或失败时回退免费翻译服务（出口 IP 被 Google 风控时建议配置本端点）。', this.uiLocale))
               .fontSize(13).fontColor(MUTED).width('100%')
+            Row({ space: 10 }) {
+              Column({ space: 4 }) {
+                Text(tr('自动翻译', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                Text(tr('开启后自动翻译视频标题与评论区；关闭后显示原文。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.autoTranslate }).selectedColor(this.accent)
+                .accessibilityText(tr('自动翻译', this.uiLocale)).onChange((enabled: boolean) => {
+                  this.autoTranslate = enabled;
+                })
+            }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15).margin({ top: 10 })
             Text(tr('接口地址（Base URL）', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold)
               .fontColor(INK).margin({ top: 8 })
             TextInput({ text: this.llmBaseUrl, placeholder: 'https://api.siliconflow.cn' })
@@ -2319,6 +2339,27 @@ struct Index {
       .onClick(() => this.openBrowse(path, tr(title, this.uiLocale)))
   }
 
+  private onAutoTranslateSettingChanged(): void {
+    this.storeSetting('autoTranslate', this.autoTranslate);
+  }
+
+  /** 日志记录开关：开启立即落盘，关闭停止并自动导出本次会话。 */
+  private setLogRecording(enabled: boolean): void {
+    if (enabled === this.logRecording) {
+      return;
+    }
+    this.logRecording = enabled;
+    this.storeSetting('logRecording', enabled);
+    if (enabled) {
+      startAppHilogRecording();
+      this.getUIContext().getPromptAction().showToast({ message: tr('开始记录日志', this.uiLocale) });
+    } else {
+      stopAppHilogRecording();
+      this.getUIContext().getPromptAction().showToast({ message: tr('已停止记录', this.uiLocale) });
+      this.exportDiagnosticLogs();
+    }
+  }
+
   private loadDiagnosticLogs(): void {
     const text = readAppHilog();
     this.rawLogLines = text.length > 0 ? text.split('\n').filter((line: string) => line.length > 0) : [];
@@ -2396,6 +2437,24 @@ struct Index {
   @Builder
   logsPanel() {
     Column() {
+      Row({ space: 10 }) {
+        Column({ space: 4 }) {
+          Row({ space: 7 }) {
+            Text(this.logRecording ? tr('正在记录日志', this.uiLocale) : tr('记录日志', this.uiLocale))
+              .fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+            if (this.logRecording) {
+              Circle({ width: 8, height: 8 }).fill('#E62E2E')
+            }
+          }
+          Text(this.logRecording ? tr('日志正在写入文件，停止后自动导出。', this.uiLocale) :
+            tr('开启后开始记录本次会话日志；停止时自动导出。', this.uiLocale))
+            .fontSize(13).fontColor(MUTED)
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.logRecording }).selectedColor(this.accent)
+          .accessibilityText(tr('记录日志', this.uiLocale))
+          .onChange((enabled: boolean) => this.setLogRecording(enabled))
+      }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15)
+        .margin({ top: 10, left: 16, right: 16 })
       Row({ space: 8 }) {
         TextInput({ text: this.logKeyword, placeholder: tr('搜索日志', this.uiLocale) })
           .height(40).fontSize(13).fontColor(INK).backgroundColor(LIGHT).borderRadius(13)

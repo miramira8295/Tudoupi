@@ -1,7 +1,8 @@
 import { webview } from '@kit.ArkWeb';
 import { UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
-import { hilog, initAppHilog } from './utils/AppHilog';
+import { preferences } from '@kit.ArkData';
+import { hilog, initAppHilog, startAppHilogRecording } from './utils/AppHilog';
 import { updateSystemUiLanguage } from './i18n/UiLanguage';
 import { NetworkProxyConfig } from './network/NetworkProxyConfig';
 import { SubtitleLlmConfig } from './player/SubtitleLlmConfig';
@@ -9,6 +10,7 @@ import { SubtitleLlmConfig } from './player/SubtitleLlmConfig';
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want): void {
     initAppHilog(this.context);
+    this.initEarlyLogRecording();
     const source = want.parameters?.qtubeMseSource;
     const explicitProbe = this.context.applicationInfo.debug &&
       (source === 'youtube' || source === 'fixture' || source === 'rolling' || source === 'audio');
@@ -29,6 +31,19 @@ export default class EntryAbility extends UIAbility {
     }
     this.initNetworkProxy();
     SubtitleLlmConfig.init(this.context);
+  }
+
+  /** 启动早期读取“记录日志”偏好，保证冷启动日志也能被记录。 */
+  private initEarlyLogRecording(): void {
+    preferences.getPreferences(this.context, { name: 'appearance' }).then(store => {
+      return store.get('logRecording', false);
+    }).then(value => {
+      if (value === true) {
+        startAppHilogRecording();
+      }
+    }).catch(() => {
+      // 偏好不可用时保持默认不记录。
+    });
   }
 
   /** 启动时应用已保存的代理配置（WebView override / 应用级代理 / SOCKS5 桥）。 */
