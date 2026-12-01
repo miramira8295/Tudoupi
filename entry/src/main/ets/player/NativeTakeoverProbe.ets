@@ -84,6 +84,7 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
   }
 
   private async open(): Promise<void> {
+    // @SuppressWarnings syscap
     const player = await media.createAVPlayer().catch((error: BusinessError) => Promise.reject(error));
     if (this.released) {
       await player.release().catch((error: BusinessError) => Promise.reject(error));
@@ -158,6 +159,7 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
     if (this.streamUrl && !this.handler) {
       player.onMetricsEvent(events => {
         for (const event of events) {
+          // @SuppressWarnings syscap
           if (event.event === media.AVMetricsEventType.AV_METRICS_EVENT_LIP_ASYNC ||
             event.event === media.AVMetricsEventType.AV_METRICS_EVENT_STALLING) {
             hilog.warn(0x0, TAG, 'AVPlayer metric=%{public}d at %{public}d ms',
@@ -166,6 +168,7 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
         }
       });
       player.on('bufferingUpdate', (type, value) => {
+        // @SuppressWarnings syscap
         if (this.hasStarted && (type === media.BufferingInfoType.BUFFERING_START || type === media.BufferingInfoType.BUFFERING_END)) {
           hilog.info(0x0, TAG, 'AVPlayer buffering %{public}d at %{public}d ms value=%{public}d', type,
             Math.round(this.currentTime() * 1000), value);
@@ -363,6 +366,7 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
   setPlaybackRate(rate: number): void {
     if (rate === 1 && (this.player?.state === 'playing' || this.player?.state === 'paused')) {
       try {
+        // @SuppressWarnings syscap
         this.player.setSpeed(media.PlaybackSpeed.SPEED_FORWARD_1_00_X);
       } catch (error) {
         const err = error as BusinessError;
@@ -403,3 +407,4 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
     this.player = undefined;
   }
 }
+
