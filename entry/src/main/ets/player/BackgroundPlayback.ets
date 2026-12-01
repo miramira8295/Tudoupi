@@ -178,7 +178,7 @@ export class BackgroundPlayback {
     if (this.artwork) {
       metadata.mediaImage = this.artwork;
     }
-    await this.session.setAVMetadata(metadata);
+    await this.session.setAVMetadata(metadata).catch((error: BusinessError) => Promise.reject(error));
     if (this.artwork) {
       hilog.info(0x0, 'QtubeRelay', 'AVSession creator artwork published pixelMap=%{public}d',
         typeof this.artwork === 'string' ? 0 : 1);
@@ -199,7 +199,7 @@ export class BackgroundPlayback {
     if (this.durationMs > 0) {
       state.duration = this.durationMs;
     }
-    await this.session?.setAVPlaybackState(state);
+    await this.session?.setAVPlaybackState(state).catch((error: BusinessError) => Promise.reject(error));
   }
 
   private async apply(playing: boolean): Promise<void> {
@@ -255,8 +255,9 @@ export class BackgroundPlayback {
       actionType: wantAgent.OperationType.START_ABILITY,
       requestCode: 0,
       actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
-    });
-    const task = await backgroundTaskManager.startBackgroundRunning(this.context, ['audioPlayback'], agent);
+    }).catch((error: BusinessError) => Promise.reject(error));
+    const task = await backgroundTaskManager.startBackgroundRunning(this.context, ['audioPlayback'], agent)
+      .catch((error: BusinessError) => Promise.reject(error));
     const taskId = task.continuousTaskId;
     this.taskId = taskId;
     hilog.info(0x0, 'QtubeRelay', 'Background audio task registered id=%{public}d', taskId ?? -1);

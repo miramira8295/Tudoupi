@@ -134,7 +134,7 @@ async function fetchTextBody(url: string, cookie: string): Promise<string> {
       readTimeout: 20000
     };
     ProxyHttp.applyProxyToOptions(options, url);
-    const response = await client.request(url, options);
+    const response = await client.request(url, options).catch((error: BusinessError) => Promise.reject(error));
     if (response.responseCode !== 200) {
       throw new Error('http ' + response.responseCode);
     }

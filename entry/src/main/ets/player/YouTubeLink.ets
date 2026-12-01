@@ -21,7 +21,7 @@ export function parseVideoId(input: string): string | undefined {
     if (link.hostname === 'youtu.be' && segments.length === 1) {
       id = segments[0];
     } else if (YOUTUBE_HOSTS.includes(link.hostname) && link.pathname === '/watch') {
-      id = link.searchParams.get('v');
+      id = link.params.get('v');
     } else if (segments.length === 2 &&
       ((YOUTUBE_HOSTS.includes(link.hostname) && ['embed', 'shorts', 'live'].includes(segments[0])) ||
       (EMBED_HOSTS.includes(link.hostname) && segments[0] === 'embed'))) {

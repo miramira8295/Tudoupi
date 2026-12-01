@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { webview } from '@kit.ArkWeb';
@@ -24,7 +25,10 @@ export class VideoDownload {
   }
 
   private async collect(controller: webview.WebviewController, progress: (percent: number) => void): Promise<number> {
-    const file = await fs.open(this.tempPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    const file = await fs.open(this.tempPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC)
+      .catch((error: BusinessError) => {
+        throw new Error('Cannot create temp file: ' + (error.message ?? `${error.code}`));
+      });
     let duration = 0;
     let offset = 0;
     let collected = 0;
@@ -83,8 +87,11 @@ export class VideoDownload {
         await new Promise<void>(resolve => { setTimeout(resolve, 450); });
       }
       return 0;
+    } catch (error) {
+      const err = error as BusinessError;
+      throw new Error(err.message ?? String(error));
     } finally {
-      await fs.close(file);
+      await fs.close(file).catch(() => {});
     }
   }
 

@@ -79,14 +79,14 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
         .catch(() => {});
     }
     if (!this.released) {
-      await player.prepare();
+      await player.prepare().catch((error: BusinessError) => Promise.reject(error));
     }
   }
 
   private async open(): Promise<void> {
-    const player = await media.createAVPlayer();
+    const player = await media.createAVPlayer().catch((error: BusinessError) => Promise.reject(error));
     if (this.released) {
-      await player.release();
+      await player.release().catch((error: BusinessError) => Promise.reject(error));
       return;
     }
     this.player = player;
@@ -301,7 +301,7 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
     await this.backgroundSession.update(true, this.title);
     if (!this.released && this.wantsPlay &&
       (player.state === 'prepared' || player.state === 'paused' || player.state === 'completed')) {
-      await player.play();
+      await player.play().catch((error: BusinessError) => Promise.reject(error));
     }
   }
 
@@ -362,7 +362,12 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
 
   setPlaybackRate(rate: number): void {
     if (rate === 1 && (this.player?.state === 'playing' || this.player?.state === 'paused')) {
-      this.player.setSpeed(media.PlaybackSpeed.SPEED_FORWARD_1_00_X);
+      try {
+        this.player.setSpeed(media.PlaybackSpeed.SPEED_FORWARD_1_00_X);
+      } catch (error) {
+        const err = error as BusinessError;
+        this.reportError(err);
+      }
       this.handler?.handlePlaybackRateChanged(rate);
     }
   }

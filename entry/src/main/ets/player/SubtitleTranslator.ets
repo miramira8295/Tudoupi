@@ -324,7 +324,7 @@ async function translateLlmBatch(texts: string[], targetLang: string, cfg: Subti
       readTimeout: 60000
     };
     ProxyHttp.applyProxyToOptions(options, endpoint);
-    const response = await client.request(endpoint, options);
+    const response = await client.request(endpoint, options).catch((error: BusinessError) => Promise.reject(error));
     if (response.responseCode === 401 || response.responseCode === 403) {
       throw new Error(`llm auth failed (http ${response.responseCode})`);
     }
@@ -378,7 +378,7 @@ function extractLlmContent(result: string | Object | ArrayBuffer): LlmChatResult
   if (typeof result === 'string') {
     text = result;
   } else if (result instanceof ArrayBuffer) {
-    text = new util.TextDecoder('utf-8').decodeWithStream(new Uint8Array(result));
+    text = new util.TextDecoder('utf-8').decodeToString(new Uint8Array(result));
   } else {
     text = JSON.stringify(result);
   }
@@ -454,7 +454,7 @@ async function translateGtxBatch(texts: string[], gtxTarget: string): Promise<st
       extraData: body
     };
     ProxyHttp.applyProxyToOptions(options, url);
-    const response = await client.request(url, options);
+    const response = await client.request(url, options).catch((error: BusinessError) => Promise.reject(error));
     if (response.responseCode !== 200) {
       throw new Error('http ' + response.responseCode);
     }

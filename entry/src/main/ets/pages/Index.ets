@@ -309,12 +309,26 @@ struct Index {
     this.mainWindow?.off('avoidAreaChange', this.onFeedInsetsChanged);
   }
 
+  private toast(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message });
+    } catch (_) {
+    }
+  }
+
   private updateFeedBottomInset(): void {
     if (!this.mainWindow) {
       return;
     }
-    const system = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).bottomRect.height;
-    const gesture = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR).bottomRect.height;
+    let system = 0;
+    let gesture = 0;
+    try {
+      system = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).bottomRect.height;
+      gesture = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR).bottomRect.height;
+    } catch (error) {
+      const err = error as BusinessError;
+      throw new Error(err.message ?? String(error));
+    }
     this.feedBottomInset = this.getUIContext().px2vp(Math.max(system, gesture));
   }
 
@@ -442,7 +456,12 @@ struct Index {
       const color = choice === 'dark' ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK :
         choice === 'light' ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT :
         ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET;
-      context.getApplicationContext().setColorMode(color);
+      try {
+        context.getApplicationContext().setColorMode(color);
+      } catch (error) {
+        const err = error as BusinessError;
+        throw new Error(err.message ?? String(error));
+      }
       this.colorMode = choice;
     }
   }
@@ -664,7 +683,7 @@ struct Index {
         usingCache: false
       };
       ProxyHttp.applyProxyToOptions(options, url);
-      const response = await client.request(url, options);
+      const response = await client.request(url, options).catch((error: BusinessError) => Promise.reject(error));
       return response.responseCode;
     } finally {
       client.destroy();
@@ -1145,7 +1164,7 @@ struct Index {
           this.cacheShortsCards();
           hilog.info(0, 'QtubeShorts', 'Refreshed list with %{public}d new items', fresh.length);
         } else if (this.activeTab === 1) {
-          this.getUIContext().getPromptAction().showToast({ message: tr('暂时没有新的 Shorts，请稍后再试', this.uiLocale) });
+          this.toast(tr('暂时没有新的 Shorts，请稍后再试', this.uiLocale));
         }
       }
     }
@@ -1693,10 +1712,13 @@ struct Index {
       }
       this.getUIContext().getPromptAction().showToast({ message: tr('已保存到下载文件夹', this.uiLocale) });
     } catch (_) {
-      this.getUIContext().getPromptAction().showToast({ message: tr('保存失败', this.uiLocale) });
+      this.toast(tr('保存失败', this.uiLocale));
     } finally {
       if (src) {
-        fs.closeSync(src);
+        try {
+          fs.closeSync(src);
+        } catch (_) {
+        }
       }
     }
   }
@@ -2352,10 +2374,10 @@ struct Index {
     this.storeSetting('logRecording', enabled);
     if (enabled) {
       startAppHilogRecording();
-      this.getUIContext().getPromptAction().showToast({ message: tr('开始记录日志', this.uiLocale) });
+      this.toast(tr('开始记录日志', this.uiLocale));
     } else {
       stopAppHilogRecording();
-      this.getUIContext().getPromptAction().showToast({ message: tr('已停止记录', this.uiLocale) });
+      this.toast(tr('已停止记录', this.uiLocale));
       this.exportDiagnosticLogs();
     }
   }
@@ -2390,7 +2412,7 @@ struct Index {
     clearAppHilog();
     this.rawLogLines = [];
     this.logLines = [];
-    this.getUIContext().getPromptAction().showToast({ message: tr('日志已清空', this.uiLocale) });
+    this.toast(tr('日志已清空', this.uiLocale));
   }
 
   private async exportDiagnosticLogs(): Promise<void> {
@@ -2416,10 +2438,13 @@ struct Index {
       }
       this.getUIContext().getPromptAction().showToast({ message: tr('日志已导出', this.uiLocale) });
     } catch (_) {
-      this.getUIContext().getPromptAction().showToast({ message: tr('导出失败', this.uiLocale) });
+      this.toast(tr('导出失败', this.uiLocale));
     } finally {
       if (src) {
-        fs.closeSync(src);
+        try {
+          fs.closeSync(src);
+        } catch (_) {
+        }
       }
     }
   }

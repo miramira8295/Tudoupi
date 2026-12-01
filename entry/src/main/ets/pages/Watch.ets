@@ -805,14 +805,21 @@ export struct WatchPage {
   private async awaitDetailsScript(kick: string, token: string, iterations: number,
     controller?: webview.WebviewController): Promise<string> {
     const target = controller ?? this.detailsController;
-    await target.runJavaScript(kick);
+    await target.runJavaScript(kick).catch((error: BusinessError) => Promise.reject(error));
     for (let i = 0; i < iterations; i++) {
       await new Promise<void>(resolve => { setTimeout(resolve, 200); });
-      const result = await target.runJavaScriptExt('window.' + token);
+      const result = await target.runJavaScriptExt('window.' + token)
+        .catch((error: BusinessError) => Promise.reject(error));
       if (result.getType() !== webview.JsMessageType.STRING) {
         continue;
       }
-      let text = result.getString();
+      let text = '';
+      try {
+        text = result.getString();
+      } catch (error) {
+        const err = error as BusinessError;
+        throw new Error(err.message ?? String(error));
+      }
       if (text.startsWith('"')) {
         try {
           text = JSON.parse(text) as string;
@@ -1751,7 +1758,7 @@ export struct WatchPage {
     }
     const context = this.getUIContext().getHostContext();
     if (context) {
-      const bytes = context.resourceManager.getRawFileContentSync('fragment-probe.js');
+      const bytes = this.readResourceScript(context, 'fragment-probe.js');
       let flag = '';
       if (mode === 'rolling' || mode === 'audio') {
         flag = 'globalThis.qtubeRolling = true;\n';
@@ -1761,7 +1768,7 @@ export struct WatchPage {
       }
       if (mode === 'audio') {
         flag += 'globalThis.qtubeAudioRelay = true;\n';
-        const requests = context.resourceManager.getRawFileContentSync('audio-only-request.js');
+        const requests = this.readResourceScript(context, 'audio-only-request.js');
         scripts.push({ script: new util.TextDecoder().decodeToString(requests),
           scriptRules: ['https://www.youtube.com'] });
       }
@@ -1771,6 +1778,15 @@ export struct WatchPage {
     return scripts;
   }
 
+  private readResourceScript(context: common.Context, name: string): Uint8Array {
+    try {
+      return context.resourceManager.getRawFileContentSync(name);
+    } catch (error) {
+      const err = error as BusinessError;
+      throw new Error(err.message ?? String(error));
+    }
+  }
+
   private downloadScripts(): ScriptItem[] {
     // Downloads reuse the desktop watch-page source mechanism, independent of
     // the configured playback source: the /embed/ player client can be blocked
@@ -1778,7 +1794,7 @@ export struct WatchPage {
     const scripts: ScriptItem[] = [];
     const context = this.getUIContext().getHostContext();
     if (context) {
-      const bytes = context.resourceManager.getRawFileContentSync('fragment-probe.js');
+      const bytes = this.readResourceScript(context, 'fragment-probe.js');
       scripts.push({
         script: 'globalThis.qtubeRolling = true;\nglobalThis.qtubeWatchSource = true;\n' +
           'window.qtubeFileDownload = true;\n' + new util.TextDecoder().decodeToString(bytes),
@@ -2017,10 +2033,22 @@ export struct WatchPage {
     if (!this.foregroundHandoffAt || now - this.foregroundHandoffAt > 3200) {
       this.foregroundHandoffAt = now;
       const target = Math.min(Math.max(time, this.duration ? this.duration - 0.4 : time), time + (playing ? 0.7 : 0));
-      await this.controller.runJavaScript('window.qtubePrepareForeground?.(' + target + ',' + playing + ')');
+      await this.controller.runJavaScript('window.qtubePrepareForeground?.(' + target + ',' + playing + ')')
+        .catch((error: BusinessError) => Promise.reject(error));
     }
-    const restored = await this.controller.runJavaScriptExt('window.qtubeCommitForeground?.(' + time + ',' + playing + ') ?? false');
-    if (generation !== this.generation || this.inBackground || !restored.getBoolean()) {
+    const restored = await this.controller.runJavaScriptExt('window.qtubeCommitForeground?.(' + time + ',' + playing + ') ?? false')
+      .catch((error: BusinessError) => Promise.reject(error));
+    if (generation !== this.generation || this.inBackground) {
+      return false;
+    }
+    let restoredOk = false;
+    try {
+      restoredOk = restored.getBoolean();
+    } catch (error) {
+      const err = error as BusinessError;
+      throw new Error(err.message ?? String(error));
+    }
+    if (!restoredOk) {
       return false;
     }
     this.usingFragments = false;
@@ -2052,8 +2080,16 @@ export struct WatchPage {
     const chunkLimit = 128 * 1024;
     for (let offset = 0; offset < size && generation === this.generation; offset += chunkLimit) {
       const length = Math.min(chunkLimit, size - offset);
-      const result = await this.controller.runJavaScriptExt(object + '.read(' + offset + ',' + length + ')');
-      const part = new Uint8Array(result.getArrayBuffer());
+      const result = await this.controller.runJavaScriptExt(object + '.read(' + offset + ',' + length + ')')
+        .catch((error: BusinessError) => Promise.reject(error));
+      let buffer: ArrayBuffer;
+      try {
+        buffer = result.getArrayBuffer();
+      } catch (error) {
+        const err = error as BusinessError;
+        throw new Error(err.message ?? String(error));
+      }
+      const part = new Uint8Array(buffer);
       if (part.length !== length) {
         throw new Error('Incomplete fragment transfer');
       }
@@ -3549,7 +3585,7 @@ export struct WatchPage {
     const kick = `(window.${token}='',fetch(${JSON.stringify(url)},{credentials:'include'})`
       + `.then(r=>r.text().then(t=>{window.${token}=r.ok?t:'QTUBE_HTTP_'+r.status;}))`
       + `.catch(e=>{window.${token}='QTUBE_ERR_'+(e&&e.message?e.message:e);}),'kicked')`;
-    await this.controller.runJavaScript(kick);
+    await this.controller.runJavaScript(kick).catch((error: BusinessError) => Promise.reject(error));
     return await this.pollWebViewWindowVar(token, 60);
   }
 
@@ -3557,11 +3593,18 @@ export struct WatchPage {
   private async pollWebViewWindowVar(token: string, iterations: number): Promise<string> {
     for (let i = 0; i < iterations; i++) {
       await new Promise<void>(resolve => { setTimeout(resolve, 200); });
-      const result = await this.controller.runJavaScriptExt(`window.${token}`);
+      const result = await this.controller.runJavaScriptExt(`window.${token}`)
+        .catch((error: BusinessError) => Promise.reject(error));
       if (result.getType() !== webview.JsMessageType.STRING) {
         continue;
       }
-      let text = result.getString();
+      let text = '';
+      try {
+        text = result.getString();
+      } catch (error) {
+        const err = error as BusinessError;
+        throw new Error(err.message ?? String(error));
+      }
       if (text.startsWith('"')) {
         text = JSON.parse(text) as string;
       }
@@ -3661,7 +3704,7 @@ export struct WatchPage {
       + `try{var x=this;if(x.__qtubeU){var rec={u:x.__qtubeU,h:x.__qtubeH};window.__qtubeCap.push(rec);`
       + `x.addEventListener('load',function(){try{rec.s=x.status;}catch(e){}});}}catch(e){}`
       + `return osd.apply(this,arguments);};return 'installed';})()`;
-    const r = await this.controller.runJavaScript(hook);
+    const r = await this.controller.runJavaScript(hook).catch((error: BusinessError) => Promise.reject(error));
     hilog.info(0x0, TAG, 'Timedtext hook: %{public}s', this.decodeJsResult(r));
   }
 
@@ -3685,7 +3728,7 @@ export struct WatchPage {
       if (seq !== this.subtitleSeq) {
         throw new Error('stale');
       }
-      const r = await this.controller.runJavaScript(js);
+      const r = await this.controller.runJavaScript(js).catch((error: BusinessError) => Promise.reject(error));
       const res = this.decodeJsResult(r);
       if (res === 'ok') {
         hilog.info(0x0, TAG, 'Steer captions: lang=%{public}s kind=%{public}s tlang=%{public}s',
@@ -3720,9 +3763,16 @@ export struct WatchPage {
         throw new Error('stale');
       }
       await new Promise<void>(resolve => { setTimeout(resolve, 1000); });
-      const r = await this.controller.runJavaScriptExt(js);
+      const r = await this.controller.runJavaScriptExt(js).catch((error: BusinessError) => Promise.reject(error));
       if (r.getType() === webview.JsMessageType.STRING) {
-        const url = this.decodeJsResult(r.getString());
+        let raw = '';
+        try {
+          raw = r.getString();
+        } catch (error) {
+          const err = error as BusinessError;
+          throw new Error(err.message ?? String(error));
+        }
+        const url = this.decodeJsResult(raw);
         if (url.length > 0) {
           return url;
         }
@@ -3850,9 +3900,16 @@ export struct WatchPage {
         throw new Error('stale');
       }
       await new Promise<void>(resolve => { setTimeout(resolve, 1000); });
-      const r = await this.controller.runJavaScriptExt(js);
+      const r = await this.controller.runJavaScriptExt(js).catch((error: BusinessError) => Promise.reject(error));
       if (r.getType() === webview.JsMessageType.STRING) {
-        const url = this.decodeJsResult(r.getString());
+        let raw = '';
+        try {
+          raw = r.getString();
+        } catch (error) {
+          const err = error as BusinessError;
+          throw new Error(err.message ?? String(error));
+        }
+        const url = this.decodeJsResult(raw);
         if (url.length > 0) {
           return url;
         }
@@ -4668,7 +4725,7 @@ export struct WatchPage {
             }, (message: LiveChatMessage) => message.id)
           }.width('100%').padding(17).alignItems(HorizontalAlign.Start)
         }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
-          .onScroll((_xOffset: number, yOffset: number) => {
+          .onDidScroll((_xOffset: number, yOffset: number, _scrollState: ScrollState) => {
             if (yOffset < 0) {
               this.liveFollowTail = false;
             }

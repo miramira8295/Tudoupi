@@ -44,9 +44,14 @@ export class SubtitleLlmConfig {
     if (!store) {
       return cfg;
     }
-    cfg.baseUrl = store.getSync(KEY_BASE_URL, 'https://api.siliconflow.cn') as string;
-    cfg.model = store.getSync(KEY_MODEL, 'THUDM/GLM-4-9B-0414') as string;
-    cfg.apiKey = store.getSync(KEY_API_KEY, '') as string;
+    try {
+      cfg.baseUrl = store.getSync(KEY_BASE_URL, cfg.baseUrl) as string;
+      cfg.model = store.getSync(KEY_MODEL, cfg.model) as string;
+      cfg.apiKey = store.getSync(KEY_API_KEY, cfg.apiKey) as string;
+    } catch (e) {
+      hilog.warn(0x0, 'QtubeSubtitles', 'subtitle llm config load failed: %{public}s',
+        e instanceof Error ? e.message : String(e));
+    }
     return cfg;
   }
 
@@ -65,9 +70,14 @@ export class SubtitleLlmConfig {
     if (!store) {
       return;
     }
-    store.putSync(KEY_BASE_URL, next.baseUrl.trim());
-    store.putSync(KEY_MODEL, next.model.trim());
-    store.putSync(KEY_API_KEY, next.apiKey.trim());
+    try {
+      store.putSync(KEY_BASE_URL, next.baseUrl.trim());
+      store.putSync(KEY_MODEL, next.model.trim());
+      store.putSync(KEY_API_KEY, next.apiKey.trim());
+    } catch (e) {
+      hilog.warn(0x0, 'QtubeSubtitles', 'subtitle llm config persist failed: %{public}s',
+        e instanceof Error ? e.message : String(e));
+    }
     store.flush().catch(() => {
       hilog.warn(0x0, 'QtubeSubtitles', 'subtitle llm preferences flush failed');
     });

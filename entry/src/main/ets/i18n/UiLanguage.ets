@@ -1,7 +1,9 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { i18n } from '@kit.LocalizationKit';
+import { hilog } from '../utils/AppHilog';
 import { SettingChoice } from '../player/PlaybackPreferences';
 
 export const UI_LANGUAGES: SettingChoice[] = [
@@ -45,15 +47,29 @@ export async function setUiLanguage(context: common.UIAbilityContext, language: 
   const revision = ++generation;
   let next: Record<string, string> = {};
   if (nextLocale !== 'zh-Hans') {
-    const bytes = await context.resourceManager.getRawFileContent('ui-locales/' + nextLocale + '.json');
-    next = JSON.parse(new util.TextDecoder('utf-8').decodeWithStream(bytes)) as Record<string, string>;
+    try {
+      const bytes = await context.resourceManager.getRawFileContent('ui-locales/' + nextLocale + '.json');
+      next = JSON.parse(new util.TextDecoder('utf-8').decodeToString(bytes)) as Record<string, string>;
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.warn(0x0, 'UiLanguage', 'load locale %{public}s failed: %{public}s',
+        nextLocale, err.message ?? String(error));
+      return;
+    }
   }
   if (revision !== generation) return;
   if (persist) {
-    const store = await preferences.getPreferences(context, { name: 'qtube-language' });
-    if (revision !== generation) return;
-    await store.put('language', language);
-    await store.flush();
+    try {
+      const store = await preferences.getPreferences(context, { name: 'qtube-language' });
+      if (revision !== generation) return;
+      await store.put('language', language);
+      await store.flush();
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.warn(0x0, 'UiLanguage', 'persist language %{public}s failed: %{public}s',
+        language, err.message ?? String(error));
+      return;
+    }
   }
   if (revision !== generation) return;
   locale = nextLocale;
@@ -64,9 +80,17 @@ export async function setUiLanguage(context: common.UIAbilityContext, language: 
 }
 
 export async function initializeUiLanguage(context: common.UIAbilityContext): Promise<void> {
-  const store = await preferences.getPreferences(context, { name: 'qtube-language' });
-  const saved = await store.get('language', 'system');
-  const selected = typeof saved === 'string' && UI_LANGUAGES.some(option => option.value === saved) ? saved : 'system';
+  let selected = 'system';
+  try {
+    const store = await preferences.getPreferences(context, { name: 'qtube-language' });
+    const saved = await store.get('language', 'system');
+    if (typeof saved === 'string' && UI_LANGUAGES.some(option => option.value === saved)) {
+      selected = saved;
+    }
+  } catch (error) {
+    const err = error as BusinessError;
+    hilog.warn(0x0, 'UiLanguage', 'read saved language failed: %{public}s', err.message ?? String(error));
+  }
   await setUiLanguage(context, selected);
 }
 

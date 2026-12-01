@@ -1,4 +1,5 @@
 import { socket } from '@kit.NetworkKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '../utils/AppHilog';
 
@@ -47,7 +48,7 @@ const CRLF: string = '\r\n';
 const IDLE_HEAD_TIMEOUT_MS: number = 30000;
 
 function encodeText(s: string): ArrayBuffer {
-  return new util.TextEncoder().encode(s).buffer as ArrayBuffer;
+  return new util.TextEncoder().encodeInto(s).buffer as ArrayBuffer;
 }
 
 /** Best-effort structured error description (netstack throws BusinessError objects). */
@@ -171,7 +172,7 @@ function parseAuthority(authority: string): Socks5Target | undefined {
 }
 
 function encodeTextBytes(s: string): Uint8Array {
-  return new util.TextEncoder().encode(s);
+  return new util.TextEncoder().encodeInto(s);
 }
 
 /** 把字节数组打成一帧待发送的 ArrayBuffer。 */
@@ -453,7 +454,7 @@ async function doSocks5Handshake(tcp: socket.TCPSocket, reader: HandshakeReader,
     greeting.push(SOCKS_AUTH_USERPASS);
   }
   greeting[1] = greeting.length - 2;
-  await tcp.send({ data: frameOf(greeting) });
+  await tcp.send({ data: frameOf(greeting) }).catch((error: BusinessError) => Promise.reject(error));
   const sel = await reader.readExactly(2);
   if (sel[0] !== SOCKS_VER) {
     throw new SocksHandshakeError(`bad greeting reply version=${sel[0]}`);
@@ -475,7 +476,7 @@ async function doSocks5Handshake(tcp: socket.TCPSocket, reader: HandshakeReader,
     for (let i = 0; i < p.length; i++) {
       authReq.push(p[i]);
     }
-    await tcp.send({ data: frameOf(authReq) });
+    await tcp.send({ data: frameOf(authReq) }).catch((error: BusinessError) => Promise.reject(error));
     const authReply = await reader.readExactly(2);
     if (authReply[1] !== 0x00) {
       throw new SocksHandshakeError('username/password rejected by server', true);
@@ -489,7 +490,7 @@ async function doSocks5Handshake(tcp: socket.TCPSocket, reader: HandshakeReader,
   for (let i = 0; i < targetBytes.length; i++) {
     connectReq.push(targetBytes[i]);
   }
-  await tcp.send({ data: frameOf(connectReq) });
+  await tcp.send({ data: frameOf(connectReq) }).catch((error: BusinessError) => Promise.reject(error));
 
   const head = await reader.readExactly(4);
   if (head[0] !== SOCKS_VER) {
@@ -609,9 +610,9 @@ async function doHttpConnectHandshake(tcp: socket.TCPSocket, reader: HandshakeRe
   if (cfg.username.length > 0) {
     lines.push(proxyAuthorizationLine(cfg));
   }
-  await tcp.send({ data: encodeText(lines.join(CRLF) + CRLF + CRLF) });
+  await tcp.send({ data: encodeText(lines.join(CRLF) + CRLF + CRLF) }).catch((error: BusinessError) => Promise.reject(error));
   const headBytes = await reader.readHttpHead(HTTP_UPSTREAM_MAX_HEAD_BYTES);
-  const headText = new util.TextDecoder().decode(headBytes.slice());
+  const headText = new util.TextDecoder().decodeToString(headBytes.slice());
   const statusLine = (headText.split(CRLF)[0] || '').trim();
   const m = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(statusLine);
   if (!m) {
@@ -826,7 +827,7 @@ function pipeConnections(client: socket.TCPSocketConnection, tunnel: socket.TCPS
 }
 
 async function sendRaw(conn: socket.TCPSocketConnection, data: ArrayBuffer): Promise<void> {
-  await conn.send({ data });
+  await conn.send({ data }).catch((error: BusinessError) => Promise.reject(error));
 }
 
 /** Rewrite the request line to origin-form, strip proxy-only headers. */
@@ -919,7 +920,7 @@ function handleConnection(conn: socket.TCPSocketConnection, cfg: Socks5Config): 
         }
         // Request head complete: the idle guard has done its job.
         clearIdleTimer();
-        const headText = new util.TextDecoder().decode(raw.subarray(0, headerEnd).slice());
+        const headText = new util.TextDecoder().decodeToString(raw.subarray(0, headerEnd).slice());
         const headLines = headText.split(CRLF);
         const requestLine = headLines[0] || '';
         const parts = requestLine.split(' ');

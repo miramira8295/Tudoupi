@@ -1,6 +1,7 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { socket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '../utils/AppHilog';
 
 interface PlaylistItem {
@@ -42,12 +43,13 @@ export class FragmentPlaylist {
 
   async open(): Promise<string> {
     this.server.on('connect', client => this.accept(client));
-    await this.server.listen({ address: '127.0.0.1', family: 1, port: 0 });
+    await this.server.listen({ address: '127.0.0.1', family: 1, port: 0 })
+      .catch((error: BusinessError) => Promise.reject(error));
     if (this.closed) {
       await this.server.close().catch(() => {});
       return '';
     }
-    const bound = await this.server.getLocalAddress();
+    const bound = await this.server.getLocalAddress().catch((error: BusinessError) => Promise.reject(error));
     this.base = 'http://127.0.0.1:' + bound.port + this.token;
     return this.base + 'stream.m3u8';
   }
@@ -87,14 +89,15 @@ export class FragmentPlaylist {
       return;
     }
     const filePath = cachePath + '/' + item.sequence.toString() + '.m4s';
-    const file = await fs.open(filePath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
+    const file = await fs.open(filePath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY)
+      .catch((error: BusinessError) => Promise.reject(error));
     try {
-      const written = await fs.write(file.fd, bytes.buffer);
+      const written = await fs.write(file.fd, bytes.buffer).catch((error: BusinessError) => Promise.reject(error));
       if (written !== bytes.length) {
         throw new Error('Incomplete cached media segment');
       }
     } finally {
-      await fs.close(file);
+      await fs.close(file).catch(() => {});
     }
     item.cachedPath = filePath;
     item.bytes = undefined;
@@ -108,12 +111,15 @@ export class FragmentPlaylist {
     if (!item.cachedPath) {
       return undefined;
     }
-    const file = await fs.open(item.cachedPath, fs.OpenMode.READ_ONLY);
+    const file = await fs.open(item.cachedPath, fs.OpenMode.READ_ONLY)
+      .catch((error: BusinessError) => Promise.reject(error));
     try {
-      const bytes = new Uint8Array((await fs.stat(file.fd)).size);
-      return await fs.read(file.fd, bytes.buffer) === bytes.length ? bytes : undefined;
+      const bytes = new Uint8Array(
+        (await fs.stat(file.fd).catch((error: BusinessError) => Promise.reject(error))).size);
+      return await fs.read(file.fd, bytes.buffer).catch((error: BusinessError) => Promise.reject(error)) ===
+        bytes.length ? bytes : undefined;
     } finally {
-      await fs.close(file);
+      await fs.close(file).catch(() => {});
     }
   }
 
@@ -247,9 +253,9 @@ export class FragmentPlaylist {
     }
     const header = 'HTTP/1.1 ' + status + '\r\nContent-Type: ' + type + '\r\nContent-Length: ' +
       (content?.length ?? 0) + '\r\nConnection: close\r\nCache-Control: no-store\r\n' + range + '\r\n';
-    await connection.send({ data: header });
+    await connection.send({ data: header }).catch((error: BusinessError) => Promise.reject(error));
     if (content && match?.[1] === 'GET') {
-      await connection.send({ data: content.buffer });
+      await connection.send({ data: content.buffer }).catch((error: BusinessError) => Promise.reject(error));
     }
   }
 }

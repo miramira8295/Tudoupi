@@ -1,4 +1,5 @@
 import { http } from '@kit.NetworkKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '../utils/AppHilog';
 import { ProxyHttp } from '../network/ProxyHttp';
 import { SubtitleLlmConfig } from './SubtitleLlmConfig';
@@ -153,7 +154,7 @@ async function requestGtxChunk(endpoint: string, lines: string[], target: string
       extraData: 'q=' + encodeURIComponent(lines.join('\n'))
     };
     ProxyHttp.applyProxyToOptions(options, url);
-    const response = await request.request(url, options);
+    const response = await request.request(url, options).catch((error: BusinessError) => Promise.reject(error));
     if (response.responseCode !== 200) {
       throw new Error('gtx http ' + response.responseCode);
     }

@@ -87,7 +87,12 @@ export class NetworkProxyConfig {
     if (!store) {
       return fallback;
     }
-    return store.getSync(key, fallback) as string;
+    try {
+      return store.getSync(key, fallback) as string;
+    } catch (e) {
+      logger.warn(`proxy preference read ${key} failed: ${e instanceof Error ? e.message : String(e)}`);
+      return fallback;
+    }
   }
 
   private static setString(key: string, value: string): void {
@@ -95,7 +100,11 @@ export class NetworkProxyConfig {
     if (!store) {
       return;
     }
-    store.putSync(key, value);
+    try {
+      store.putSync(key, value);
+    } catch (e) {
+      logger.warn(`proxy preference write ${key} failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
     store.flush().catch(() => {
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'network proxy preferences flush failed');
     });
