@@ -1177,9 +1177,22 @@ export struct WatchPage {
     this.commentShowOriginal[id] = !(this.commentShowOriginal[id] === true);
   }
 
-  /** 视频标题自动翻译：与评论共用引擎调度（LLM 优先，gtx 兜底）。 */
-  private scheduleTitleTranslation(): void {
-    if (!this.autoTranslate) {
+  /** 手动翻译单条评论：开关关闭时由评论旁“翻译”按钮触发，失败后可重试。 */
+  private translateCommentManually(comment: WebComment): void {
+    if (!comment.id || !comment.message.trim() ||
+      this.commentTranslations[comment.id] ||
+      this.translationQueue.some((item: WebComment): boolean => item.id === comment.id) ||
+      (this.translatedCommentIds.has(comment.id) && !this.failedCommentIds.has(comment.id))) {
+      return;
+    }
+    this.failedCommentIds.delete(comment.id);
+    this.translationQueue.push(comment);
+    this.drainTranslationQueue();
+  }
+
+  /** 视频标题自动翻译：与评论共用引擎调度（LLM 优先，gtx 兜底）。manual=true 时由“翻译”按钮触发，不受开关限制。 */
+  private scheduleTitleTranslation(manual: boolean = false): void {
+    if (!manual && !this.autoTranslate) {
       return;
     }
     const source = this.title.trim();
@@ -4806,6 +4819,10 @@ export struct WatchPage {
                 { buttonStyle: ButtonStyleMode.TEXTUAL })
                 .fontSize(12).height(30).padding({ left: 0, right: 8 }).fontColor(SECONDARY)
                 .onClick(() => this.toggleTitleOriginal())
+            } else if (!this.autoTranslate) {
+              Button(tr('翻译', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL })
+                .fontSize(12).height(30).padding({ left: 0, right: 8 }).fontColor(SECONDARY)
+                .onClick(() => this.scheduleTitleTranslation(true))
             }
             if (this.views || this.description || this.channel) {
               Navigation()
@@ -4904,6 +4921,10 @@ export struct WatchPage {
             { buttonStyle: ButtonStyleMode.TEXTUAL })
             .fontSize(12).height(30).padding({ left: 0, right: 8 }).fontColor(SECONDARY)
             .onClick(() => this.toggleCommentOriginal(comment.id))
+        } else if (!this.autoTranslate) {
+          Button(tr('翻译', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL })
+            .fontSize(12).height(30).padding({ left: 0, right: 8 }).fontColor(SECONDARY)
+            .onClick(() => this.translateCommentManually(comment))
         }
         this.commentActions(comment)
         if (!nested && !this.replyParent && comment.repliesLabel) {

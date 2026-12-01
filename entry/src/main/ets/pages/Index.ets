@@ -2154,7 +2154,7 @@ struct Index {
             Row({ space: 10 }) {
               Column({ space: 4 }) {
                 Text(tr('自动翻译', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                Text(tr('开启后自动翻译视频标题与评论区；关闭后显示原文。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                Text(tr('开启后自动翻译视频标题与评论区；关闭后显示原文，可点击“翻译”手动翻译。', this.uiLocale)).fontSize(13).fontColor(MUTED)
               }.alignItems(HorizontalAlign.Start).layoutWeight(1)
               Toggle({ type: ToggleType.Switch, isOn: this.autoTranslate }).selectedColor(this.accent)
                 .accessibilityText(tr('自动翻译', this.uiLocale)).onChange((enabled: boolean) => {
