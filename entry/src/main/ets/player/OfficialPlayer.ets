@@ -1,6 +1,15 @@
 import { hilog } from '../utils/AppHilog';
 import { STREAM_QUALITIES } from './PlaybackPreferences';
 
+export interface StreamVideoFormat {
+  itag: number;
+  quality: string;
+  height: number;
+  fps: number;
+  codec: string;
+  hdr: boolean;
+}
+
 export interface PlayerState {
   ready: boolean;
   state: number;
@@ -13,6 +22,7 @@ export interface PlayerState {
   pipReady: boolean;
   videoCodec: string;
   qualities?: string[];
+  videoFormats?: StreamVideoFormat[];
   pipStatus: string;
   pipDetail: string;
   pipSequence: number;

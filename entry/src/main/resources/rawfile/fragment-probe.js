@@ -317,12 +317,75 @@
     const preferredQuality = params.get('appQuality') || globalThis.appPreferredQuality || '';
     let selectedQuality = '';
     let qualities = [];
+    let videoFormats = [];
+    const qualityOfFormat = (fmt) => {
+      if (typeof fmt?.quality === 'string' && qualityTokens.includes(fmt.quality)) {
+        return fmt.quality;
+      }
+      const w = Number(fmt?.width) || 0;
+      const h = Number(fmt?.height) || 0;
+      if (w <= 0 || h <= 0) return '';
+      const shortSide = Math.min(w, h);
+      const longSide = Math.max(w, h);
+      const nominalHeight = Math.max(shortSide, longSide * 9 / 16);
+      const idx = qualityHeights.findIndex(level => nominalHeight >= level * 0.96);
+      return idx >= 0 ? qualityTokens[idx] : '';
+    };
+    const readAdaptiveVideoFormats = () => {
+      const player = playerOf();
+      const resp = player?.getPlayerResponse?.() || globalThis.ytInitialPlayerResponse;
+      const raw = resp?.streamingData?.adaptiveFormats;
+      if (!Array.isArray(raw) || !raw.length) return [];
+      const seen = new Set();
+      const result = [];
+      for (const item of raw) {
+        const itag = Number(item?.itag) || 0;
+        if (itag <= 0 || seen.has(itag)) continue;
+        const mime = typeof item?.mimeType === 'string' ? item.mimeType : '';
+        // SABR mp4ReadTrack 仅解封装 MP4（avc1/avc3/vpc1/vp09/av01），过滤非 MP4 容器避免选出不可播流。
+        if (!/^video\/mp4\b/i.test(mime)) continue;
+        let codec = '';
+        if (/\bavc[13]\b/i.test(mime)) codec = 'avc';
+        else if (/\b(vp0?9|vpc1)\b/i.test(mime)) codec = 'vp9';
+        else if (/\bav01\b/i.test(mime)) codec = 'av1';
+        if (!codec) continue;
+        const quality = qualityOfFormat(item);
+        if (!quality) continue;
+        seen.add(itag);
+        const h = Number(item?.height) || qualityHeights[qualityTokens.indexOf(quality)] || 0;
+        const fps = Number(item?.fps) || 30;
+        const transfer = String(item?.colorInfo?.transferCharacteristics || '');
+        const label = String(item?.qualityLabel || '');
+        const hdr = /PQ|HLG|SMPTEST2084|ARIB_STD_B67/i.test(transfer) || /\bHDR\b/i.test(label);
+        result.push({ itag, quality, height: h, fps, codec, hdr });
+      }
+      return result;
+    };
+    const refreshVideoFormats = () => {
+      const parsed = readAdaptiveVideoFormats();
+      if (parsed.length && parsed.length !== videoFormats.length) {
+        videoFormats = parsed;
+      }
+      const merged = new Set(qualities);
+      for (const fmt of videoFormats) {
+        merged.add(fmt.quality);
+      }
+      const ordered = qualityTokens.filter(level => merged.has(level));
+      if (ordered.length && ordered.join(',') !== qualities.join(',')) {
+        qualities = ordered;
+      }
+    };
     const selectQuality = () => {
+      refreshVideoFormats();
       const player = playerOf();
       if (!player || typeof player.getAvailableQualityLevels !== 'function') return;
       const available = player.getAvailableQualityLevels();
       if (!Array.isArray(available) || !available.length) return;
-      const allowed = qualityTokens.filter(level => available.includes(level));
+      const merged = new Set(qualities);
+      for (const level of available) {
+        if (qualityTokens.includes(level)) merged.add(level);
+      }
+      const allowed = qualityTokens.filter(level => merged.has(level));
       if (allowed.length && allowed.join(',') !== qualities.join(',')) {
         qualities = allowed;
       }
@@ -384,7 +447,7 @@
           duration: ready ? player.getDuration?.() || 0 : 0,
           error, rate: ready ? player.getPlaybackRate?.() || 1 : 1,
           rates: ready ? player.getAvailablePlaybackRates?.() || [1] : [1],
-          captionSize: -9, qualities, pipReady: false, videoCodec: 'avc',
+          captionSize: -9, qualities, videoFormats, pipReady: false, videoCodec: 'avc',
           pipStatus: '', pipDetail: '', pipSequence: 0 };
       },
       toggle() {

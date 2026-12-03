@@ -88,24 +88,24 @@ export class MpvControlPlayer {
         this.controller.setVideoSurfaceSize(width, height);
       }
       this.controller.setProperty('pause', autoplay && startPaused !== true ? 'no' : 'yes');
-      this.controller.setProperty('hwdec',
-        AppStorage.get<boolean>('hwdecEnabled') !== false ? 'ohcodec-copy' : 'no');
+      const hwdecEnabled = AppStorage.get<boolean>('hwdecEnabled') !== false;
+      this.controller.setProperty('hwdec', hwdecEnabled ? 'ohcodec-copy' : 'no');
       this.controller.setProperty('hr-seek', 'yes');
       this.controller.setProperty('hr-seek-demuxer-offset', '7');
       this.controller.setProperty('demuxer-readahead-secs', '12');
       this.controller.setProperty('demuxer-lavf-o', 'live_start_index=0');
       this.controller.setStatsObservationEnabled(true);
-      // 华为超分（VPE 细节增强）：设备支持且用户开启时接入链路，
-      // 不支持机型静默回退直连渲染。
+      // 华为超分（VPE 细节增强）：设备支持、用户开启且启用硬解时接入链路，
+      // 软解与不支持机型静默回退直连渲染（软解经 VPE 会不出画面）。
       this.srSupported = probeVideoSuperResolution();
-      this.srWanted = this.srSupported && AppStorage.get<boolean>('srEnabled') !== false;
+      this.srWanted = this.srSupported && hwdecEnabled && AppStorage.get<boolean>('srEnabled') !== false;
       if (this.srWanted) {
         this.srEngaged = true;
         this.controller.setSuperResolutionEnabled(true);
       }
       this.controller.setMedia(url, Math.max(0, Math.round((start - base) * 1000)));
       hilog.info(0, TAG, 'Starting libmpv bridge, hwdec %{public}s, super resolution %{public}s',
-        AppStorage.get<boolean>('hwdecEnabled') !== false ? 'on' : 'off',
+        hwdecEnabled ? 'on' : 'off',
         this.srWanted ? 'wanted' : 'off');
     } else {
       this.failed = true;
@@ -151,14 +151,15 @@ export class MpvControlPlayer {
     this.sourceGammaName = this.controller.getProperty('video-params/gamma');
     this.sourcePrimariesName = this.controller.getProperty('video-params/primaries');
     this.targetGammaName = this.controller.getProperty('video-target-params/gamma');
-    // 华为超分 HDR 门控：HDR 片源经 VPE 链路会丢失 HDR 送显标签（VPE 输入
-    // 面未按 HDR 标记），自动停用；回到 SDR 自动恢复。
-    const srEffective = this.srWanted && !HdrSupport.isHdrTransfer(this.sourceGammaName);
+    // 华为超分门控：HDR 片源经 VPE 链路会丢失 HDR 送显标签，软解（hwdec-current === 'no'，
+    // 如无 AV1/VP9 硬解时播 2K/4K）经 VPE 会不出画面；两者均自动停用，回到硬解 SDR 自动恢复。
+    const softDecode = this.decoderName === 'no';
+    const srEffective = this.srWanted && !softDecode && !HdrSupport.isHdrTransfer(this.sourceGammaName);
     if (srEffective !== this.srEngaged) {
       this.srEngaged = srEffective;
       this.controller.setSuperResolutionEnabled(srEffective);
-      hilog.info(0, TAG, 'Super resolution %{public}s, source gamma %{public}s',
-        srEffective ? 'engaged' : 'released', this.sourceGammaName);
+      hilog.info(0, TAG, 'Super resolution %{public}s, source gamma %{public}s, hwdec %{public}s',
+        srEffective ? 'engaged' : 'released', this.sourceGammaName, this.decoderName);
     }
     if ((status & MediaStatus.End) !== 0) {
       if (!this.ended) {
