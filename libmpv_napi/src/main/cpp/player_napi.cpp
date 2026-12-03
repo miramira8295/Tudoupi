@@ -15,6 +15,7 @@
 #include "global_napi.h"
 #include "hwdec_probe.h"
 #include "vpe_super_resolution.h"
+#include <qos/qos.h>
 #include "media_info_napi.h"
 #include "mux_napi.h"
 #include "stream/mpv_stream_bridge.h"
@@ -276,6 +277,8 @@ void StartCommandLoop(PlayerContext& ctx)
 
     ctx.commandLoopRunning = true;
     ctx.commandThread = thread([&ctx]() {
+        const int qosRet = OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv", "commandThread QoS USER_INTERACTIVE ret=%{public}d", qosRet);
         while (ctx.commandLoopRunning.load()) {
             function<void(PlayerContext&)> task;
             {
@@ -1129,7 +1132,7 @@ bool EnsureMpv(PlayerContext& ctx)
         SetOptionString(ctx.mpv, "gpu-context", "ohosvk");
         SetOptionString(ctx.mpv, "ao", "ohaudio");
         SetOptionString(ctx.mpv, "audio-buffer", "0.4");
-        SetOptionString(ctx.mpv, "hwdec", "ohcodec-copy");
+        SetOptionString(ctx.mpv, "hwdec", "ohcodec,ohcodec-copy");
         // Prefer OHCodec; lavc falls back to software when HW is missing.
         SetOptionString(ctx.mpv, "vd-lavc-software-fallback", "yes");
         // Whitelist only codecs with a real hardware decoder on this device (probe
@@ -1151,8 +1154,12 @@ bool EnsureMpv(PlayerContext& ctx)
         SetOptionString(ctx.mpv, "hdr-compute-peak", "no");
         SetOptionString(ctx.mpv, "video-sync", "audio");
         SetOptionString(ctx.mpv, "framedrop", "vo");
-        // Soft VP9/AV1: skip loopfilter on non-keyframes (no quality hit on HW).
+        // Soft VP9/AV1: skip loopfilter on non-keyframes, 6 parallel threads (prime+big
+        // cores on mobile big.LITTLE), fast decode + direct rendering to cut CPU overhead.
         SetOptionString(ctx.mpv, "vd-lavc-skiploopfilter", "nonkey");
+        SetOptionString(ctx.mpv, "vd-lavc-threads", "6");
+        SetOptionString(ctx.mpv, "vd-lavc-fast", "yes");
+        SetOptionString(ctx.mpv, "vd-lavc-dr", "yes");
         // Product path: vo=gpu-next + hwdec=ohcodec-copy.
         // Background audio-only uses vid=no at app layer, not a VO switch.
         SetOptionString(ctx.mpv, "keep-open", "yes");

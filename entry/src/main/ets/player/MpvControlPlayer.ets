@@ -71,7 +71,8 @@ export class MpvControlPlayer {
   private onFailure?: () => void;
 
   constructor(url: string, surfaceId: string, autoplay: boolean, base: number,
-    start: number, width: number, height: number, background?: BackgroundPlayback, startPaused?: boolean) {
+    start: number, width: number, height: number, background?: BackgroundPlayback, startPaused?: boolean,
+    audioUrl?: string) {
     this.base = base;
     this.background = background;
     this.surfaceWidth = width;
@@ -88,24 +89,29 @@ export class MpvControlPlayer {
         this.controller.setVideoSurfaceSize(width, height);
       }
       this.controller.setProperty('pause', autoplay && startPaused !== true ? 'no' : 'yes');
-      const hwdecEnabled = AppStorage.get<boolean>('hwdecEnabled') !== false;
-      this.controller.setProperty('hwdec', hwdecEnabled ? 'ohcodec-copy' : 'no');
+      const hwdecOnly = AppStorage.get<boolean>('hwdecEnabled') !== false;
+      // 仅硬解模式与自动模式均优先启用 ohcodec 零拷贝硬解（并兼容 ohcodec-copy）；自动模式下由画质列表
+      // 放开 VP9/AV1，遇到本机无硬解的编码时 libmpv 会自动无缝回退软解。
+      this.controller.setProperty('hwdec', 'ohcodec,ohcodec-copy');
       this.controller.setProperty('hr-seek', 'yes');
       this.controller.setProperty('hr-seek-demuxer-offset', '7');
       this.controller.setProperty('demuxer-readahead-secs', '12');
       this.controller.setProperty('demuxer-lavf-o', 'live_start_index=0');
+      if (audioUrl && audioUrl.startsWith('http://127.0.0.1:')) {
+        this.controller.setProperty('audio-file', audioUrl);
+      }
       this.controller.setStatsObservationEnabled(true);
-      // 华为超分（VPE 细节增强）：设备支持、用户开启且启用硬解时接入链路，
-      // 软解与不支持机型静默回退直连渲染（软解经 VPE 会不出画面）。
+      // 华为超分（VPE 细节增强）：设备支持且用户开启时接入链路（硬解/软解均放开），
+      // 不支持机型与 HDR 片源静默回退直连渲染。
       this.srSupported = probeVideoSuperResolution();
-      this.srWanted = this.srSupported && hwdecEnabled && AppStorage.get<boolean>('srEnabled') !== false;
+      this.srWanted = this.srSupported && AppStorage.get<boolean>('srEnabled') !== false;
       if (this.srWanted) {
         this.srEngaged = true;
         this.controller.setSuperResolutionEnabled(true);
       }
       this.controller.setMedia(url, Math.max(0, Math.round((start - base) * 1000)));
       hilog.info(0, TAG, 'Starting libmpv bridge, hwdec %{public}s, super resolution %{public}s',
-        hwdecEnabled ? 'on' : 'off',
+        hwdecOnly ? 'hw-only' : 'auto(hw-first)',
         this.srWanted ? 'wanted' : 'off');
     } else {
       this.failed = true;
@@ -151,10 +157,9 @@ export class MpvControlPlayer {
     this.sourceGammaName = this.controller.getProperty('video-params/gamma');
     this.sourcePrimariesName = this.controller.getProperty('video-params/primaries');
     this.targetGammaName = this.controller.getProperty('video-target-params/gamma');
-    // 华为超分门控：HDR 片源经 VPE 链路会丢失 HDR 送显标签，软解（hwdec-current === 'no'，
-    // 如无 AV1/VP9 硬解时播 2K/4K）经 VPE 会不出画面；两者均自动停用，回到硬解 SDR 自动恢复。
-    const softDecode = this.decoderName === 'no';
-    const srEffective = this.srWanted && !softDecode && !HdrSupport.isHdrTransfer(this.sourceGammaName);
+    // 华为超分 HDR 门控：HDR 片源经 VPE 链路会丢失 HDR 送显标签，自动停用；回到 SDR 自动恢复。
+    // 硬解与软解（如 AV1/VP9）均允许走 VPE。
+    const srEffective = this.srWanted && !HdrSupport.isHdrTransfer(this.sourceGammaName);
     if (srEffective !== this.srEngaged) {
       this.srEngaged = srEffective;
       this.controller.setSuperResolutionEnabled(srEffective);

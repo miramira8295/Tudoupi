@@ -42,7 +42,7 @@ import { decodeLiveChatResult, decodeLiveChatToken, decodeLiveViewerCount, fetch
 import { PIP_FRAME_SCRIPT, PIP_ORIGINS } from '../player/PictureInPicture';
 import { decodePlayer, playerPage, PlayerState, READ_PLAYER, StreamVideoFormat } from '../player/OfficialPlayer';
 import { runDirectLinkProbeOnce, ProbeWebViewBridge, PLAYER_CAPTURE_HOOK_SCRIPT, SabrStreamSession,
-  UmpPageReqDiag, sabrDecodeSeed } from '../player/DirectLinkProbe';
+  SabrVideoSpec, UmpPageReqDiag, sabrDecodeSeed } from '../player/DirectLinkProbe';
 
 const TAG = 'VideoLink';
 const BACKGROUND = '#000000';
@@ -126,24 +126,199 @@ function sabrVideoItagOf(quality: string): number {
   }
 }
 
-/**
- * 从片源真实 MP4 adaptiveFormats 中按目标画质选最优 SABR 视频 itag：
- * - 目标画质不可用时向下找最近一档（仍无则向上找最近一档）；
- * - 开启硬解时优先设备支持硬解的编码，无硬解时仍允许拉取 >1080p 走软解；
- * - 同画质同编码下优先匹配屏幕 HDR 能力与高帧率（如 60fps）。
- */
-function selectSabrVideoItag(formats: StreamVideoFormat[], quality: string, hwVp9: boolean, hwAv1: boolean,
-  hwdecEnabled: boolean, preferHdr: boolean): number {
-  const target = quality && quality !== 'auto' ? quality : 'hd1080';
+interface QualitySelection {
+  quality: string;
+  fps: number;
+  hdr: number; // -1 = 未指定, 0 = SDR, 1 = HDR
+}
+
+function normalizeFpsBucket(fps: number): number {
+  if (fps >= 55) {
+    return 60;
+  }
+  if (fps >= 45) {
+    return 50;
+  }
+  if (fps >= 27) {
+    return 30;
+  }
+  if (fps >= 22) {
+    return 24;
+  }
+  return fps > 0 ? Math.round(fps) : 30;
+}
+
+function parseQualityChoice(value: string): QualitySelection {
+  if (value.startsWith('fmt:')) {
+    const parts = value.split(':');
+    const quality = parts[1] || 'hd1080';
+    const fps = Number.parseInt(parts[2] || '0') || 0;
+    const hdr = parts[3] === '1' ? 1 : (parts[3] === '0' ? 0 : -1);
+    return { quality, fps, hdr };
+  }
+  return { quality: value && value !== 'auto' ? value : 'hd1080', fps: 0, hdr: -1 };
+}
+
+function baseQualityOf(value: string): string {
+  if (!value || value === 'auto') {
+    return '';
+  }
+  if (value.startsWith('fmt:')) {
+    return value.split(':')[1] || '';
+  }
+  return value;
+}
+
+function nominalHeightOfQuality(quality: string): number {
+  const found = STREAM_QUALITIES.find(option => option.value === quality);
+  return found ? (Number.parseInt(found.label) || 0) : 0;
+}
+
+interface QualityBucket {
+  quality: string;
+  qualityIdx: number;
+  fps: number;
+  hdr: boolean;
+  value: string;
+}
+
+/** 从片源真实 adaptiveFormats（MP4 + WebM）构建带帧率与 HDR 标签的画质菜单选项。 */
+function buildQualityChoices(formats: StreamVideoFormat[], fallbackQualities?: string[]): SettingChoice[] {
   if (formats.length === 0) {
-    return sabrVideoItagOf(target);
+    if (!fallbackQualities || fallbackQualities.length === 0) {
+      return [];
+    }
+    return STREAM_QUALITIES.filter(option => fallbackQualities.includes(option.value));
+  }
+  const fpsPerQuality = new Map<string, Set<number>>();
+  const bucketMap = new Map<string, QualityBucket>();
+  for (let i = 0; i < formats.length; i++) {
+    const fmt = formats[i];
+    const qIdx = SABR_QUALITY_ORDER.indexOf(fmt.quality);
+    if (qIdx < 0) {
+      continue;
+    }
+    const fpsBucket = normalizeFpsBucket(fmt.fps);
+    let fpsSet = fpsPerQuality.get(fmt.quality);
+    if (!fpsSet) {
+      fpsSet = new Set<number>();
+      fpsPerQuality.set(fmt.quality, fpsSet);
+    }
+    fpsSet.add(fpsBucket);
+    const key = `fmt:${fmt.quality}:${fpsBucket}:${fmt.hdr ? 1 : 0}`;
+    if (!bucketMap.has(key)) {
+      bucketMap.set(key, {
+        quality: fmt.quality,
+        qualityIdx: qIdx,
+        fps: fpsBucket,
+        hdr: fmt.hdr,
+        value: key
+      });
+    }
+  }
+  const buckets = Array.from(bucketMap.values());
+  buckets.sort((a: QualityBucket, b: QualityBucket) => {
+    if (a.qualityIdx !== b.qualityIdx) {
+      return a.qualityIdx - b.qualityIdx;
+    }
+    if (a.hdr !== b.hdr) {
+      return a.hdr ? -1 : 1;
+    }
+    return b.fps - a.fps;
+  });
+  const result: SettingChoice[] = [];
+  for (let i = 0; i < buckets.length; i++) {
+    const b = buckets[i];
+    const baseLabel = STREAM_QUALITIES.find(o => o.value === b.quality)?.label ?? b.quality;
+    let label = `${baseLabel} ${b.fps}fps`;
+    if (b.hdr) {
+      label += ' HDR';
+    }
+    result.push({ value: b.value, label });
+  }
+  return result;
+}
+
+function isCodecHwSupported(codec: string, hwAvc: boolean, hwVp9: boolean, hwAv1: boolean): boolean {
+  if (codec === 'avc') {
+    return hwAvc;
+  }
+  if (codec === 'vp9') {
+    return hwVp9;
+  }
+  if (codec === 'av1') {
+    return hwAv1;
+  }
+  return false;
+}
+
+/**
+ * 按当前模式与设备能力过滤可选视频流：
+ * - 设备不支持 HDR 时过滤掉 HDR 档位；
+ * - 硬件解码开关开启（hwOnly=true）时只保留本机支持硬解的编码流；
+ * - 硬件解码开关关闭（hwOnly=false，自动模式）时保留全部可软解流（VP9/AV1）。
+ */
+function filterEligibleFormats(formats: StreamVideoFormat[], hwOnly: boolean, hwAvc: boolean, hwVp9: boolean,
+  hwAv1: boolean, supportsHdr: boolean): StreamVideoFormat[] {
+  let result = supportsHdr ? formats : formats.filter((item: StreamVideoFormat) => !item.hdr);
+  if (hwOnly) {
+    const hwMatched = result.filter((item: StreamVideoFormat) =>
+      isCodecHwSupported(item.codec, hwAvc, hwVp9, hwAv1));
+    if (hwMatched.length > 0) {
+      result = hwMatched;
+    }
+  }
+  return result;
+}
+
+function toSabrVideoSpec(fmt: StreamVideoFormat): SabrVideoSpec {
+  return {
+    itag: fmt.itag,
+    height: fmt.height > 0 ? fmt.height : nominalHeightOfQuality(fmt.quality),
+    container: fmt.container || 'mp4',
+    codec: fmt.codec || '',
+    lastModified: fmt.lastModified || '',
+    xtags: fmt.xtags || ''
+  };
+}
+
+/**
+ * 从片源真实 adaptiveFormats（MP4 + WebM）中按目标画质（含精确帧率/HDR 选项）选最优 SABR 视频流：
+ * - 精确档位（fmt:quality:fps:hdr）优先精确匹配帧率与 HDR；
+ * - 目标画质不可用时向下找最近一档（仍无则向上找最近一档）；
+ * - 同档位同时有 MP4 与 WebM 时优先 MP4（支持本地 HLS 无缝 seek），仅 WebM 时直接走 WebM 双轨播放；
+ * - 开启硬解时优先设备支持硬解的编码，无硬解时仍允许拉取 >1080p 走软解。
+ */
+function selectSabrVideoFormat(formats: StreamVideoFormat[], qualityPref: string, hwAvc: boolean,
+  hwVp9: boolean, hwAv1: boolean, hwOnly: boolean, preferHdr: boolean): SabrVideoSpec {
+  const parsed = parseQualityChoice(qualityPref);
+  const target = parsed.quality;
+  // 仅硬解模式下，选流池严格限定为本机支持硬解的编码，绝不放行软解流。
+  let pool = formats;
+  if (hwOnly) {
+    const hwPool = formats.filter((item: StreamVideoFormat) =>
+      isCodecHwSupported(item.codec, hwAvc, hwVp9, hwAv1));
+    if (hwPool.length > 0) {
+      pool = hwPool;
+    }
+  }
+  if (pool.length === 0) {
+    const itag = sabrVideoItagOf(target);
+    return {
+      itag,
+      height: nominalHeightOfQuality(target) || 1080,
+      container: 'mp4',
+      codec: itag >= 400 ? 'av1' : 'avc',
+      lastModified: '',
+      xtags: ''
+    };
   }
   const targetIdx = SABR_QUALITY_ORDER.indexOf(target);
   const startIdx = targetIdx >= 0 ? targetIdx : SABR_QUALITY_ORDER.indexOf('hd1080');
   let candidates: StreamVideoFormat[] = [];
   for (let i = startIdx; i < SABR_QUALITY_ORDER.length; i++) {
     const level = SABR_QUALITY_ORDER[i];
-    const matched = formats.filter((item: StreamVideoFormat) => item.quality === level);
+    const matched = pool.filter((item: StreamVideoFormat) => item.quality === level);
     if (matched.length > 0) {
       candidates = matched;
       break;
@@ -152,7 +327,7 @@ function selectSabrVideoItag(formats: StreamVideoFormat[], quality: string, hwVp
   if (candidates.length === 0) {
     for (let i = startIdx - 1; i >= 0; i--) {
       const level = SABR_QUALITY_ORDER[i];
-      const matched = formats.filter((item: StreamVideoFormat) => item.quality === level);
+      const matched = pool.filter((item: StreamVideoFormat) => item.quality === level);
       if (matched.length > 0) {
         candidates = matched;
         break;
@@ -160,7 +335,28 @@ function selectSabrVideoItag(formats: StreamVideoFormat[], quality: string, hwVp
     }
   }
   if (candidates.length === 0) {
-    return sabrVideoItagOf(target);
+    const itag = sabrVideoItagOf(target);
+    return {
+      itag,
+      height: nominalHeightOfQuality(target) || 1080,
+      container: 'mp4',
+      codec: itag >= 400 ? 'av1' : 'avc',
+      lastModified: '',
+      xtags: ''
+    };
+  }
+  if (parsed.hdr >= 0) {
+    const wantHdr = parsed.hdr === 1;
+    const hdrMatched = candidates.filter((item: StreamVideoFormat) => item.hdr === wantHdr);
+    if (hdrMatched.length > 0) {
+      candidates = hdrMatched;
+    }
+  }
+  if (parsed.fps > 0) {
+    const fpsMatched = candidates.filter((item: StreamVideoFormat) => normalizeFpsBucket(item.fps) === parsed.fps);
+    if (fpsMatched.length > 0) {
+      candidates = fpsMatched;
+    }
   }
   const chosenLevel = candidates[0].quality;
   const isHighRes = chosenLevel === 'highres' || chosenLevel === 'hd2160' || chosenLevel === 'hd1440';
@@ -169,26 +365,43 @@ function selectSabrVideoItag(formats: StreamVideoFormat[], quality: string, hwVp
   for (let i = 0; i < candidates.length; i++) {
     const fmt = candidates[i];
     let score = 0;
-    const hwSupported = fmt.codec === 'avc' || (fmt.codec === 'vp9' && hwVp9) || (fmt.codec === 'av1' && hwAv1);
-    if (hwdecEnabled && hwSupported) {
+    const hwSupported = isCodecHwSupported(fmt.codec, hwAvc, hwVp9, hwAv1);
+    if (hwSupported) {
       score += 100;
     }
-    if (isHighRes) {
-      if (fmt.codec === 'av1') {
-        score += 10;
-      } else if (fmt.codec === 'vp9') {
-        score += 5;
-      }
-    } else {
-      if (fmt.codec === 'avc') {
-        score += 20;
-      } else if (fmt.codec === 'vp9') {
-        score += 10;
+    if (!hwSupported) {
+      // 软解场景优先 VP9（CPU 软解开销显著低于 AV1，即便 WebM 也优先于 AV1 MP4）。
+      if (fmt.codec === 'vp9') {
+        score += 50;
+      } else if (fmt.codec === 'avc') {
+        score += 40;
       } else if (fmt.codec === 'av1') {
         score += 5;
       }
+      if (fmt.container === 'mp4') {
+        score += 15;
+      }
+    } else {
+      if (fmt.container === 'mp4') {
+        score += 30;
+      }
+      if (isHighRes) {
+        if (fmt.codec === 'vp9') {
+          score += 10;
+        } else if (fmt.codec === 'av1') {
+          score += 5;
+        }
+      } else {
+        if (fmt.codec === 'avc') {
+          score += 20;
+        } else if (fmt.codec === 'vp9') {
+          score += 10;
+        } else if (fmt.codec === 'av1') {
+          score += 5;
+        }
+      }
     }
-    if (preferHdr ? fmt.hdr : !fmt.hdr) {
+    if (parsed.hdr < 0 && (preferHdr ? fmt.hdr : !fmt.hdr)) {
       score += 15;
     }
     score += Math.min(fmt.fps > 0 ? fmt.fps : 30, 120) * 0.1;
@@ -197,21 +410,21 @@ function selectSabrVideoItag(formats: StreamVideoFormat[], quality: string, hwVp
       best = fmt;
     }
   }
-  return best.itag;
+  return toSabrVideoSpec(best);
 }
 
-/** 首选 itag 起播失败时的 AVC 兜底 itag（优先从片源真实 AVC 流中取 ≤1080p 最高档，无则 137）。 */
-function sabrFallbackAvcItag(formats: StreamVideoFormat[], failedItag: number): number {
+/** 首选 itag 起播失败时的 AVC 兜底流（优先从片源真实 MP4 AVC 流中取 ≤1080p 最高档，无则 137）。 */
+function sabrFallbackAvcFormat(formats: StreamVideoFormat[], failedItag: number): SabrVideoSpec {
   const avcStart = SABR_QUALITY_ORDER.indexOf('hd1080');
   for (let i = avcStart; i < SABR_QUALITY_ORDER.length; i++) {
     const level = SABR_QUALITY_ORDER[i];
     const match = formats.find((item: StreamVideoFormat) =>
-      item.quality === level && item.codec === 'avc' && item.itag !== failedItag);
+      item.quality === level && item.codec === 'avc' && item.container === 'mp4' && item.itag !== failedItag);
     if (match) {
-      return match.itag;
+      return toSabrVideoSpec(match);
     }
   }
-  return 137;
+  return { itag: 137, height: 1080, container: 'mp4', codec: 'avc', lastModified: '', xtags: '' };
 }
 
 @Component
@@ -512,6 +725,7 @@ export struct WatchPage {
   private usingFragments: boolean = false;
   private relay?: FragmentPlaylist;
   private relayUrl: string = '';
+  private audioRelayUrl: string = '';
   private relayTimelineBase: number = 0;
   private relaySuppressed: boolean = false;
   // SABR 原生会话（M2）：rolling 模式优先数据源；失败回落 MSE JS 探针路径。
@@ -524,7 +738,8 @@ export struct WatchPage {
   // 开播后 JS 探针喂流抑制窗口截止：给 SABR 会话留出确定性拿 relay 槽的时间
   //（attempt 门 state=1 晚于首个喂流机会，若不抑制 JS 路径会抢先建 relay）。
   private sabrHoldUntil: number = 0;
-  // SABR 硬解能力缓存与当前视频真实 MP4 adaptiveFormats 缓存。
+  // SABR 硬解能力缓存与当前视频真实 adaptiveFormats 缓存。
+  private sabrHwAvc: boolean = true;
   private sabrHwVp9: boolean = false;
   private sabrHwAv1: boolean = false;
   private sabrHwProbed: boolean = false;
@@ -2038,11 +2253,11 @@ export struct WatchPage {
       } else if (this.usesNativePlayback()) {
         // The /embed/ player client is blocked for flagged exit IPs; capture
         // fragments from the desktop watch page instead.
-        const preroll = this.requestedQuality && this.requestedQuality !== 'auto' ? 22 : 3;
+        const baseQuality = baseQualityOf(this.requestedQuality);
+        const preroll = baseQuality ? 22 : 3;
         const sourceStart = Math.max(0, start - preroll);
-        const height = Number.parseInt(STREAM_QUALITIES.find(
-          option => option.value === this.requestedQuality)?.label || '0') || 0;
-        const quality = this.requestedQuality && this.requestedQuality !== 'auto' ? this.requestedQuality : '';
+        const height = nominalHeightOfQuality(baseQuality);
+        const quality = baseQuality;
         this.controller.loadUrl(youtubeLocalizedUrl(EMBED_ORIGIN + '/watch?v=' + id + '&t=' +
           Math.floor(sourceStart) + '&appStart=' + start.toFixed(3) +
           (height > 0 ? '&appHeight=' + height.toString() : '') +
@@ -2051,7 +2266,7 @@ export struct WatchPage {
         this.controller.loadData(playerPage(id, this.origin, appOrigin, this.officialControls, start,
           autoplay && !this.standby,
           this.captionsRequested, this.preferAvc, false, youtubeLocaleParams(),
-          this.requestedQuality, start), 'text/html', 'UTF-8',
+          baseQualityOf(this.requestedQuality) || this.requestedQuality, start), 'text/html', 'UTF-8',
           appOrigin + '/watch-player', appOrigin + '/watch-player');
       }
       this.pollPlayer(this.generation, 0, start, autoplay && !this.standby);
@@ -2263,7 +2478,7 @@ export struct WatchPage {
     }
     const native = new MpvControlPlayer(source, this.nativeSurfaceId, this.requestedAutoplay && !this.standby,
       this.relayTimelineBase, this.requestedStart, this.nativeSurfaceWidth, this.nativeSurfaceHeight,
-      this.backgroundPlayback, startPaused);
+      this.backgroundPlayback, startPaused, this.params?.localPath ? undefined : this.audioRelayUrl);
     hilog.info(0x0, 'PlayerRelay', 'Starting libmpv directly at %{public}d ms, source starts at %{public}d ms%{public}s',
       Math.round(this.requestedStart * 1000), Math.round(this.relayTimelineBase * 1000),
       startPaused ? ' (early paused start)' : '');
@@ -2276,7 +2491,8 @@ export struct WatchPage {
     this.lastNativeProgress = this.relayTimelineBase;
     native.setStartHandler(() => {
       if (generation === this.generation && this.nativeControl === native) {
-        if (this.previousQuality !== undefined && Math.abs(native.currentTime() - this.requestedStart) > 1.25) {
+        if (this.previousQuality !== undefined && !this.sabrSession &&
+          Math.abs(native.currentTime() - this.requestedStart) > 10) {
           this.restorePreviousQuality();
           return;
         }
@@ -2550,6 +2766,7 @@ export struct WatchPage {
     const relay = this.relay;
     this.relay = undefined;
     this.relayUrl = '';
+    this.audioRelayUrl = '';
     this.relayTimelineBase = 0;
     if (relay || this.params?.localPath) {
       const native = this.nativeControl;
@@ -2725,6 +2942,45 @@ export struct WatchPage {
 
   // ===================== M2：SABR 原生会话（rolling 模式优先数据源） =====================
 
+  private ensureHwCapsProbed(): void {
+    if (this.sabrHwProbed) {
+      return;
+    }
+    if (AppStorage.get<boolean>('hwCapProbed') === true) {
+      this.sabrHwAvc = AppStorage.get<boolean>('hwCapAvc') !== false;
+      this.sabrHwVp9 = AppStorage.get<boolean>('hwCapVp9') === true;
+      this.sabrHwAv1 = AppStorage.get<boolean>('hwCapAv1') === true;
+      this.sabrHwProbed = true;
+      return;
+    }
+    try {
+      const caps = probeVideoHwDecoders();
+      this.sabrHwAvc = caps.avc;
+      this.sabrHwVp9 = caps.vp9;
+      this.sabrHwAv1 = caps.av1;
+      AppStorage.setOrCreate('hwCapProbed', true);
+      AppStorage.setOrCreate('hwCapAvc', caps.avc);
+      AppStorage.setOrCreate('hwCapHevc', caps.hevc);
+      AppStorage.setOrCreate('hwCapVp9', caps.vp9);
+      AppStorage.setOrCreate('hwCapAv1', caps.av1);
+    } catch (_) {
+      this.sabrHwAvc = true;
+      this.sabrHwVp9 = false;
+      this.sabrHwAv1 = false;
+    }
+    this.sabrHwProbed = true;
+    hilog.info(0x0, TAG, 'SABR hw caps avc=%{public}s vp9=%{public}s av1=%{public}s',
+      `${this.sabrHwAvc}`, `${this.sabrHwVp9}`, `${this.sabrHwAv1}`);
+  }
+
+  private eligibleVideoFormats(): StreamVideoFormat[] {
+    this.ensureHwCapsProbed();
+    const hwOnly = AppStorage.get<boolean>('hwdecEnabled') !== false;
+    const supportsHdr = AppStorage.get<boolean>('screenSupportsHdr') ?? HdrSupport.screenSupportsVideoHdr();
+    return filterEligibleFormats(this.sabrVideoFormats, hwOnly,
+      this.sabrHwAvc, this.sabrHwVp9, this.sabrHwAv1, supportsHdr);
+  }
+
   /**
    * 页面播放器起播主内容后，取其 SABR POST 为种子开原生会话；成功则本会话成为
    * relay 数据源（feedRollingPlayback 的 JS 探针路径被旁路），失败回落 JS 路径。
@@ -2810,42 +3066,34 @@ export struct WatchPage {
         wvUa = '';
       }
       const context = this.getUIContext().getHostContext();
-      if (!this.sabrHwProbed) {
-        try {
-          const caps = probeVideoHwDecoders();
-          this.sabrHwVp9 = caps.vp9;
-          this.sabrHwAv1 = caps.av1;
-        } catch (_) {
-          this.sabrHwVp9 = false;
-          this.sabrHwAv1 = false;
-        }
-        this.sabrHwProbed = true;
-        hilog.info(0x0, TAG, 'SABR hw caps vp9=%{public}s av1=%{public}s',
-          `${this.sabrHwVp9}`, `${this.sabrHwAv1}`);
-      }
-      const hwdecEnabled = AppStorage.get<boolean>('hwdecEnabled') !== false;
-      const preferHdr = HdrSupport.screenSupportsVideoHdr();
-      const itag = selectSabrVideoItag(this.sabrVideoFormats, this.activeQualityPreference(),
-        this.sabrHwVp9, this.sabrHwAv1, hwdecEnabled, preferHdr);
-      hilog.info(0x0, TAG, 'SABR session starting itag=%{public}d formats=%{public}d uaLen=%{public}d startMs=%{public}d',
-        itag, this.sabrVideoFormats.length, wvUa.length, Math.round(this.requestedStart * 1000));
-      let session = new SabrStreamSession(seed, seedUrl, wvUa, itag,
+      this.ensureHwCapsProbed();
+      const hwOnly = AppStorage.get<boolean>('hwdecEnabled') !== false;
+      const preferHdr = AppStorage.get<boolean>('screenSupportsHdr') ?? HdrSupport.screenSupportsVideoHdr();
+      const eligible = this.eligibleVideoFormats();
+      const spec = selectSabrVideoFormat(eligible, this.activeQualityPreference(),
+        this.sabrHwAvc, this.sabrHwVp9, this.sabrHwAv1, hwOnly, preferHdr);
+      hilog.info(0x0, TAG,
+        'SABR session starting itag=%{public}d(%{public}s/%{public}s/%{public}dp) mode=%{public}s formats=%{public}d/%{public}d uaLen=%{public}d startMs=%{public}d',
+        spec.itag, spec.container, spec.codec, spec.height, hwOnly ? 'hw-only' : 'auto',
+        eligible.length, this.sabrVideoFormats.length, wvUa.length,
+        Math.round(this.requestedStart * 1000));
+      let session = new SabrStreamSession(seed, seedUrl, wvUa, spec.itag,
         this.duration > 0 ? Math.round(this.duration * 1000) : 0,
-        this.usesNativePlayback() ? context?.cacheDir : undefined);
+        this.usesNativePlayback() ? context?.cacheDir : undefined, spec);
       let ok = await session.start(this.requestedStart);
       if (generation !== this.generation) {
         session.close();
         return;
       }
       if (!ok || !session.relay) {
-        const fallbackItag = sabrFallbackAvcItag(this.sabrVideoFormats, itag);
-        if (fallbackItag !== itag) {
+        const fallbackSpec = sabrFallbackAvcFormat(this.sabrVideoFormats, spec.itag);
+        if (fallbackSpec.itag !== spec.itag) {
           // 首选 itag 起播失败（片源无该档/服务器拒绝）：回退 AVC 重试一次。
           session.close();
-          hilog.warn(0x0, TAG, 'SABR itag=%{public}d start failed; retrying AVC %{public}d', itag, fallbackItag);
-          session = new SabrStreamSession(seed, seedUrl, wvUa, fallbackItag,
+          hilog.warn(0x0, TAG, 'SABR itag=%{public}d start failed; retrying AVC %{public}d', spec.itag, fallbackSpec.itag);
+          session = new SabrStreamSession(seed, seedUrl, wvUa, fallbackSpec.itag,
             this.duration > 0 ? Math.round(this.duration * 1000) : 0,
-            this.usesNativePlayback() ? context?.cacheDir : undefined);
+            this.usesNativePlayback() ? context?.cacheDir : undefined, fallbackSpec);
           ok = await session.start(this.requestedStart);
           if (generation !== this.generation) {
             session.close();
@@ -2862,7 +3110,9 @@ export struct WatchPage {
       this.sabrSession = session;
       this.relay = session.relay;
       this.relayUrl = session.relayUrl;
-      hilog.info(0x0, TAG, 'SABR session active relay=%{public}s', this.relayUrl);
+      this.audioRelayUrl = session.audioRelayUrl;
+      hilog.info(0x0, TAG, 'SABR session active relay=%{public}s audio=%{public}s',
+        this.relayUrl, this.audioRelayUrl || 'muxed');
     } catch (error) {
       const err = error as BusinessError;
       hilog.warn(0x0, TAG, 'SABR session attempt failed: %{public}s', err.message ?? `${err.code}`);
@@ -3112,10 +3362,12 @@ export struct WatchPage {
         this.openLink(this.params?.id || '', start, autoplay);
         return;
       }
-      if (sample?.qualities?.length) {
-        const levels = sample.qualities;
-        const options = STREAM_QUALITIES.filter(option => levels.includes(option.value));
-        if (options.map(option => option.value).join(',') !== this.supportedQualities.map(option => option.value).join(',')) {
+      if (this.sabrVideoFormats.length > 0 || (sample?.qualities && sample.qualities.length > 0)) {
+        const eligible = this.eligibleVideoFormats();
+        const options = buildQualityChoices(eligible,
+          this.sabrVideoFormats.length > 0 ? undefined : sample?.qualities);
+        if (options.map(option => option.value + '=' + option.label).join(',') !==
+          this.supportedQualities.map(option => option.value + '=' + option.label).join(',')) {
           this.supportedQualities = options;
         }
       }
@@ -5046,7 +5298,7 @@ export struct WatchPage {
     const position = this.nativeVisible ? native?.currentTime() ?? this.playbackTime : this.playbackTime;
     const resolution = this.nativeVideoHeight.toString() + 'p';
     const current = this.supportedQualities.find(option => option.label === resolution)?.value;
-    if (current === value) {
+    if (!value.startsWith('fmt:') && current === value) {
       this.requestedQuality = value;
       return;
     }
@@ -5077,18 +5329,30 @@ export struct WatchPage {
     return true;
   }
 
+  private isQualityOptionSelected(value: string): boolean {
+    const active = this.activeQualityPreference();
+    if (value === active) {
+      return true;
+    }
+    if (value.startsWith('fmt:') && !active.startsWith('fmt:') && active !== 'auto') {
+      const firstMatch = this.supportedQualities.find(opt => baseQualityOf(opt.value) === active);
+      return firstMatch?.value === value;
+    }
+    return false;
+  }
+
   @Builder
   qualityOption(value: string, label: string) {
     Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
       Row() {
-        Text(label).fontSize(14).fontColor(INK)
+        Text(label).fontSize(14).fontColor(INK).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         Blank()
-        if (value === this.activeQualityPreference()) {
+        if (this.isQualityOptionSelected(value)) {
           SymbolGlyph($r('sys.symbol.checkmark')).fontSize(15).fontColor([this.accent])
         }
       }.width('100%')
     }.height(34).width('100%')
-      .accessibilityText(label + (value === this.activeQualityPreference() ? tr('，已选中', this.uiLocale) : ''))
+      .accessibilityText(label + (this.isQualityOptionSelected(value) ? tr('，已选中', this.uiLocale) : ''))
       .onClick(() => this.choosePlaybackQuality(value))
   }
 
@@ -5104,11 +5368,11 @@ export struct WatchPage {
             this.qualityOption(option.value, option.label)
           }, (option: SettingChoice) => option.value)
         }.width('100%')
-      }.width('100%').constraintSize({ maxHeight: 190 }).scrollBar(BarState.Auto)
+      }.width('100%').constraintSize({ maxHeight: 240 }).scrollBar(BarState.Auto)
       if (this.supportedQualities.length === 0) {
         Text(tr('等待片源提供可选清晰度', this.uiLocale)).fontSize(12).fontColor(SECONDARY)
       }
-    }.width(185).padding(12)
+    }.width(210).padding(12)
   }
 
   @Builder
@@ -5331,9 +5595,10 @@ export struct WatchPage {
     if (!task || !id) {
       return;
     }
-    const quality = this.supportedQualities.find(option => option.label === this.nativeVideoHeight.toString() + 'p')
-      ?.value ?? '';
-    const height = Number.parseInt(STREAM_QUALITIES.find(option => option.value === quality)?.label || '0') || 0;
+    const matchedOption = this.supportedQualities.find(
+      option => (Number.parseInt(option.label) || 0) === this.nativeVideoHeight);
+    const quality = baseQualityOf(matchedOption?.value ?? '');
+    const height = nominalHeightOfQuality(quality);
     try {
       this.downloadController.loadUrl(youtubeLocalizedUrl(EMBED_ORIGIN + '/watch?v=' + id +
         '&t=0&appStart=0' + (height > 0 ? '&appHeight=' + height.toString() : '') +

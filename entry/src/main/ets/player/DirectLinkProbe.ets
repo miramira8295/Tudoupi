@@ -1423,33 +1423,45 @@ async function umpHttpPostRaw(tag: string, url: string, bodyB64: string, wvUa: s
     const options: http.HttpRequestOptions = {
       method: http.RequestMethod.POST,
       header: headers,
-      expectDataType: http.HttpDataType.ARRAY_BUFFER,
       connectTimeout: 8000,
-      readTimeout: 20000,
+      readTimeout: 45000,
       extraData: bodyAb
     };
     ProxyHttp.applyProxyToOptions(options, url);
+    const chunks: Uint8Array[] = [];
+    let totalLen = 0;
+    client.on('dataReceive', (chunk: ArrayBuffer) => {
+      if (chunk.byteLength > 0) {
+        const copy = new Uint8Array(chunk.byteLength);
+        copy.set(new Uint8Array(chunk));
+        chunks.push(copy);
+        totalLen += copy.byteLength;
+      }
+    });
     const started = Date.now();
     hilog.info(0x0, TAG, '[%{public}s] natv POST start len=%{public}d abLen=%{public}d url=%{public}s',
       tag, bodyBuf.length, bodyAb.byteLength, url.slice(0, 110));
-    const response = await client.request(url, options);
+    const responseCode = await client.requestInStream(url, options);
     const elapsed = Date.now() - started;
-    if (response.result instanceof ArrayBuffer) {
-      const data = new Uint8Array(response.result);
-      hilog.info(0x0, TAG, '[%{public}s] natv POST http=%{public}d ms=%{public}d bodyLen=%{public}d',
-        tag, response.responseCode, elapsed, data.length);
-      return { httpCode: response.responseCode, data: data };
+    const data = new Uint8Array(totalLen);
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      data.set(chunks[i], offset);
+      offset += chunks[i].byteLength;
     }
-    const resultStr = typeof response.result === 'string' ? (response.result as string).slice(0, 200) : 'non-string';
-    hilog.warn(0x0, TAG, '[%{public}s] natv POST unexpected result type http=%{public}d ms=%{public}d body=%{public}s',
-      tag, response.responseCode, elapsed, resultStr);
-    return { httpCode: response.responseCode, data: new Uint8Array(0) };
+    hilog.info(0x0, TAG, '[%{public}s] natv POST http=%{public}d ms=%{public}d bodyLen=%{public}d',
+      tag, responseCode, elapsed, data.length);
+    return { httpCode: responseCode, data: data };
   } catch (error) {
     const err = error as BusinessError;
     hilog.warn(0x0, TAG, '[%{public}s] natv POST failed: code=%{public}d msg=%{public}s',
       tag, err.code, err.message ?? '');
     return { httpCode: 0, data: new Uint8Array(0) };
   } finally {
+    try {
+      client.off('dataReceive');
+    } catch (_) {
+    }
     client.destroy();
   }
 }
@@ -1611,10 +1623,36 @@ function pbAppendBytesField(out: number[], field: number, payload: Uint8Array): 
   }
 }
 
-/** FormatId { itag=1 }：纯 itag 形态。 */
-function pbBuildFormatId(itag: number): Uint8Array {
+function pbAppendVarintBig(out: number[], v: bigint): void {
+  let n = v;
+  if (n < 0n) {
+    n = 0n;
+  }
+  while (n >= 0x80n) {
+    out.push(Number((n & 0x7fn) | 0x80n));
+    n >>= 7n;
+  }
+  out.push(Number(n));
+}
+
+/** FormatId { itag=1, last_modified=2, xtags=3 }。 */
+function pbBuildFormatId(itag: number, lastModified?: string, xtags?: string): Uint8Array {
   const out: number[] = [];
   pbAppendVarintField(out, 1, itag);
+  if (lastModified && /^\d+$/.test(lastModified)) {
+    try {
+      const lm = BigInt(lastModified);
+      if (lm > 0n) {
+        pbAppendTag(out, 2, 0);
+        pbAppendVarintBig(out, lm);
+      }
+    } catch (_) {
+    }
+  }
+  if (xtags && xtags.length > 0) {
+    const xb = new Uint8Array(buffer.from(xtags, 'utf-8').buffer);
+    pbAppendBytesField(out, 3, xb);
+  }
   return new Uint8Array(out);
 }
 
@@ -2293,6 +2331,19 @@ function sabrBuildLiveInit(video: Mp4Track, audio: Mp4Track): Uint8Array {
     mp4BuildBox('moov', mp4Concat([mvhd, vTrak, aTrak, mvex]))]);
 }
 
+/** 仅音频 fMP4 live init（供 WebM 视频双轨播放时作为独立音频 HLS 轨）。 */
+function sabrBuildAudioOnlyInit(audio: Mp4Track): Uint8Array {
+  const mvhd = mp4Copy(mp4One(audio.init, 'mvhd'));
+  mp4SetDuration(mvhd, 24, 32, 0);
+  mp4View(mvhd).setUint32(mvhd.length - 4, 3);
+  mp4SetDuration(audio.header, 28, 36, 0);
+  mp4SetDuration(audio.clock, 24, 32, 0);
+  const aTrak = mp4BuildBox('trak', mp4ChildrenExcept(mp4Children(audio.trak), 'edts'));
+  const mvex = mp4BuildBox('mvex', audio.trex);
+  return mp4Concat([mp4One(audio.stream, 'ftyp'),
+    mp4BuildBox('moov', mp4Concat([mvhd, aTrak, mvex]))]);
+}
+
 /**
  * D5 会话探针：ZERO 配方参数化 ptm 多轮请求 → 累积 → mux（live 形态 init +
  * 交错 packet，对齐 appRollingProbe 首包/续包语义）→ FragmentPlaylist 喂流。
@@ -2483,19 +2534,33 @@ export function sabrDecodeSeed(b64: string): Uint8Array | undefined {
   }
 }
 
+export interface SabrVideoSpec {
+  itag: number;
+  height: number;
+  container: string;
+  codec: string;
+  lastModified: string;
+  xtags: string;
+}
+
 export class SabrStreamSession {
   private readonly seed: Uint8Array;
   private readonly casTemplate: Uint8Array;
   private readonly audioEntry: Uint8Array;
+  private readonly videoEntry: Uint8Array;
   private readonly pageUmpUrl: string;
   private readonly wvUa: string;
   private readonly videoItag: number;
+  private readonly videoHeight: number;
+  private readonly videoCodec: string;
+  private readonly isWebm: boolean;
   private readonly durationMs: number;
   private readonly cacheDir?: string;
   private readonly rnBase: number;
   private readonly store: SabrUmpStore;
   relay?: FragmentPlaylist;
   relayUrl: string = '';
+  audioRelayUrl: string = '';
   private rounds: number = 0;
   private rnBumps: number = 0;
   private moofSeq: number = 1;
@@ -2503,6 +2568,7 @@ export class SabrStreamSession {
   private pendingAudio: Mp4Part[] = [];
   private publishedVideoAts: Set<number> = new Set<number>();
   private publishedAudioAts: Set<number> = new Set<number>();
+  private publishedWebmSeqs: Set<number> = new Set<number>();
   private publishedVideoEnd: number = 0;
   private started: boolean = false;
   private pumping: boolean = false;
@@ -2512,7 +2578,7 @@ export class SabrStreamSession {
   private nextRequestAt: number = 0;
 
   constructor(seed: Uint8Array, pageUmpUrl: string, wvUa: string, videoItag: number, durationMs: number,
-    cacheDir?: string) {
+    cacheDir?: string, videoSpec?: SabrVideoSpec) {
     const cas = pbFindBytesField(seed, 1);
     if (!cas || cas.length === 0) {
       throw new Error('SABR seed missing clientAbrState');
@@ -2522,21 +2588,27 @@ export class SabrStreamSession {
     this.audioEntry = sabrAudioEntryFromSeed(seed);
     this.pageUmpUrl = pageUmpUrl;
     this.wvUa = wvUa.length > 0 ? wvUa : DESKTOP_UA;
-    this.videoItag = videoItag;
+    this.videoItag = videoSpec ? videoSpec.itag : videoItag;
+    this.videoHeight = videoSpec && videoSpec.height > 0 ? videoSpec.height : 1080;
+    this.videoCodec = videoSpec?.codec || '';
+    this.isWebm = videoSpec?.container === 'webm';
+    this.videoEntry = pbBuildFormatId(this.videoItag, videoSpec?.lastModified, videoSpec?.xtags);
     this.durationMs = Math.max(0, Math.round(durationMs));
     this.cacheDir = cacheDir;
     // rn 偏移避开页内自己的请求序列（页内逐次 +1）与探针的 +20 段。
     this.rnBase = 20 + Math.floor(Math.random() * 4000);
-    this.store = newSabrStore(140, videoItag);
-    hilog.info(0x0, TAG, '[SABR] session seed=%{public}d itags a=140 v=%{public}d rnBase=%{public}d dur=%{public}dms',
-      this.seed.length, this.videoItag, this.rnBase, this.durationMs);
+    this.store = newSabrStore(140, this.videoItag);
+    hilog.info(0x0, TAG,
+      '[SABR] session seed=%{public}d itags a=140 v=%{public}d(%{public}s/%{public}s/%{public}dp) rnBase=%{public}d dur=%{public}dms',
+      this.seed.length, this.videoItag, this.isWebm ? 'webm' : 'mp4', this.videoCodec || 'auto',
+      this.videoHeight, this.rnBase, this.durationMs);
   }
 
   isBroken(): boolean {
     return this.broken;
   }
 
-  /** 首轮请求 → 双轨解析 → live init mux → 打开中继并发布首包。 */
+  /** 首轮请求 → 双轨解析 → live init mux（或 WebM 双轨分流）→ 打开中继并发布首包。 */
   async start(startSeconds: number): Promise<boolean> {
     if (this.started) {
       return this.relay !== undefined;
@@ -2553,6 +2625,34 @@ export class SabrStreamSession {
         this.store.video.frags.length, this.store.audio.frags.length);
       this.broken = true;
       return false;
+    }
+    if (this.isWebm) {
+      const audio = mp4ReadTrack(sabrTrackBytes(this.store.audio), 2, false, true);
+      this.store.audio.frags = [];
+      logMp4Track('SABR-A', audio);
+      const audioInit = sabrBuildAudioOnlyInit(audio);
+      const relay = new FragmentPlaylist(this.cacheDir);
+      let audioUrl = '';
+      try {
+        audioUrl = await relay.open();
+      } catch (error) {
+        const err = error as BusinessError;
+        hilog.warn(0x0, TAG, '[SABR] relay open failed: %{public}s', err.message ?? `${err.code}`);
+        relay.close();
+        this.broken = true;
+        return false;
+      }
+      relay.setInit(audioInit, audio.parts[0].at);
+      const webmUrl = relay.setWebmInit(this.store.video.init);
+      this.relay = relay;
+      this.relayUrl = webmUrl;
+      this.audioRelayUrl = audioUrl;
+      hilog.info(0x0, TAG, '[SABR] webm relay=%{public}s audio=%{public}s vInit=%{public}d aInit=%{public}d',
+        webmUrl, audioUrl, this.store.video.init.length, audioInit.length);
+      this.publishWebmFrags();
+      const freshAudio = this.takeFreshParts(audio.parts, this.publishedAudioAts);
+      await this.publishParts([], freshAudio, true, this.store.endOfTrack);
+      return true;
     }
     const video = mp4ReadTrack(sabrTrackBytes(this.store.video), 1, true, true);
     const audio = mp4ReadTrack(sabrTrackBytes(this.store.audio), 2, false, true);
@@ -2575,12 +2675,39 @@ export class SabrStreamSession {
     relay.setInit(initBytes, video.parts[0].at);
     this.relay = relay;
     this.relayUrl = url;
+    this.audioRelayUrl = '';
     hilog.info(0x0, TAG, '[SABR] relay=%{public}s init=%{public}d timelineStart=%{public}s',
       url, initBytes.length, video.parts[0].at.toFixed(2));
     const freshVideo = this.takeFreshParts(video.parts, this.publishedVideoAts);
     const freshAudio = this.takeFreshParts(audio.parts, this.publishedAudioAts);
     await this.publishParts(freshVideo, freshAudio, this.store.endOfTrack, this.store.endOfTrack);
     return true;
+  }
+
+  /** 将 WebM 视频分片按序推入中继并更新 publishedVideoEnd。 */
+  private publishWebmFrags(): number {
+    const relay = this.relay;
+    if (relay === undefined || this.store.video.frags.length === 0) {
+      return 0;
+    }
+    const frags = this.store.video.frags.slice();
+    this.store.video.frags = [];
+    frags.sort((left: SabrUmpFrag, right: SabrUmpFrag) => left.seq - right.seq);
+    let pushed = 0;
+    for (let i = 0; i < frags.length; i++) {
+      const frag = frags[i];
+      if (this.publishedWebmSeqs.has(frag.seq)) {
+        continue;
+      }
+      this.publishedWebmSeqs.add(frag.seq);
+      relay.appendWebmChunk(frag.bytes);
+      pushed++;
+      const endSec = (frag.startMs + frag.durMs) / 1000;
+      if (endSec > this.publishedVideoEnd) {
+        this.publishedVideoEnd = endSec;
+      }
+    }
+    return pushed;
   }
 
   /** 补流：缓冲前沿不足时续打轮次（ptm=已收视频末尾 ms）并发布新增分片；遵循服务器退避。 */
@@ -2609,11 +2736,22 @@ export class SabrStreamSession {
         if (Date.now() < this.nextRequestAt) {
           break; // 本轮响应带退避：等下个 pump 周期。
         }
-        const freshVideo = this.parseTrackParts(true);
-        const freshAudio = this.parseTrackParts(false);
-        await this.publishParts(freshVideo, freshAudio, false, this.store.endOfTrack);
-        if (freshVideo.length === 0 && freshAudio.length === 0 && !this.store.endOfTrack) {
-          break; // 本轮无新增：等下个 pump 周期。
+        if (this.isWebm) {
+          const pushedV = this.publishWebmFrags();
+          const freshAudio = this.parseTrackParts(false);
+          if (freshAudio.length > 0) {
+            await this.publishParts([], freshAudio, true, this.store.endOfTrack);
+          }
+          if (pushedV === 0 && freshAudio.length === 0 && !this.store.endOfTrack) {
+            break;
+          }
+        } else {
+          const freshVideo = this.parseTrackParts(true);
+          const freshAudio = this.parseTrackParts(false);
+          await this.publishParts(freshVideo, freshAudio, false, this.store.endOfTrack);
+          if (freshVideo.length === 0 && freshAudio.length === 0 && !this.store.endOfTrack) {
+            break; // 本轮无新增：等下个 pump 周期。
+          }
         }
       }
       const relay = this.relay;
@@ -2671,10 +2809,11 @@ export class SabrStreamSession {
     const relay = this.relay;
     this.relay = undefined;
     this.relayUrl = '';
+    this.audioRelayUrl = '';
     relay?.close();
   }
 
-  /** 单轮外科手术请求：剥掉种子里的 web 播放器残留状态（SmartTube 最小形状）+ cas(ptm) + 音频条目 + 视频 itag。 */
+  /** 单轮外科手术请求：清理 WebView 侧 ClientAbrState 的编码/分辨率/轨道限制，重填 cas/audio/video。 */
   private async runRound(ptmMs: number): Promise<boolean> {
     if (this.broken) {
       return false;
@@ -2682,13 +2821,26 @@ export class SabrStreamSession {
     this.rounds++;
     this.rnBumps++;
     const tag = 'SABR-R' + this.rounds;
-    const casN = pbSetVarintField(this.casTemplate, 28, ptmMs);
+    // 清理 WebView 残留限制：16=last_manual_selected_resolution, 18/19=viewport, 20=bitrate_cap,
+    // 21=sticky_resolution, 28=player_time_ms, 38=media_capabilities(WebView 屏蔽了 VP9/AV1),
+    // 40=enabled_track_types_bitfield(若抓到纯音频 seed=1 会导致 sabr.no_video_selected),
+    // 58=prefer_vp9, 59=av1_quality_threshold。
+    const casOut: number[] = pbStripTopFields(this.casTemplate, [16, 18, 19, 20, 21, 28, 38, 40, 58, 59]);
+    pbAppendVarintField(casOut, 16, this.videoHeight);
+    pbAppendVarintField(casOut, 21, this.videoHeight);
+    pbAppendVarintField(casOut, 28, ptmMs);
+    pbAppendVarintField(casOut, 40, 0);
+    if (this.videoCodec === 'vp9' || this.isWebm) {
+      pbAppendVarintField(casOut, 58, 1);
+    }
+    pbAppendVarintField(casOut, 59, 4320);
+    const casN = new Uint8Array(casOut);
     // 剥 [1 cas,2 selected,3 buffered,4 ptm,6 last-segment,16/17/18 preferred,21/22/23 未知,1000 clip 状态]，
     // 保留 5 ustreamer config / 19 streamer_context，再以我们的 cas/audio/video 重填。
     const out: number[] = pbStripTopFields(this.seed, [1, 2, 3, 4, 6, 16, 17, 18, 21, 22, 23, 1000]);
     pbAppendBytesField(out, 1, casN);
     pbAppendBytesField(out, 16, this.audioEntry);
-    pbAppendBytesField(out, 17, pbBuildFormatId(this.videoItag));
+    pbAppendBytesField(out, 17, this.videoEntry);
     const result = await umpHttpPostRaw(tag, nextUmpUrl(this.pageUmpUrl, this.rnBase + this.rnBumps),
       u8ToB64(new Uint8Array(out)), this.wvUa);
     if (result.data.length === 0) {

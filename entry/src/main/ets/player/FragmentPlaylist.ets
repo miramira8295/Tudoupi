@@ -31,6 +31,10 @@ export class FragmentPlaylist {
   private cachePath?: string;
   private keepTimeline: boolean = false;
   private inMemoryStart: number = 0;
+  private webmInit?: Uint8Array;
+  private webmChunks: Uint8Array[] = [];
+  private webmSubscribers = new Map<socket.TCPSocketConnection, Promise<void>>();
+  private webmEnded: boolean = false;
 
   constructor(cacheDirectory?: string) {
     if (cacheDirectory) {
@@ -57,6 +61,26 @@ export class FragmentPlaylist {
   setInit(bytes: Uint8Array, timelineStart: number): void {
     this.init = bytes;
     this.sourceEnd = timelineStart;
+  }
+
+  setWebmInit(bytes: Uint8Array): string {
+    this.webmInit = bytes;
+    return this.base + 'video.webm';
+  }
+
+  appendWebmChunk(bytes: Uint8Array): void {
+    if (this.closed || this.webmEnded || bytes.byteLength === 0) {
+      return;
+    }
+    this.webmChunks.push(bytes);
+    this.webmSubscribers.forEach((chain, connection) => {
+      const next = chain.then(() => this.writeWebmChunk(connection, bytes)).catch(() => {
+        this.webmSubscribers.delete(connection);
+        this.connections.delete(connection);
+        connection.close().catch(() => {});
+      });
+      this.webmSubscribers.set(connection, next);
+    });
   }
 
   async append(bytes: Uint8Array, seconds: number, end: boolean): Promise<void> {
@@ -128,6 +152,17 @@ export class FragmentPlaylist {
       this.ended = true;
       hilog.info(0x0, 'PlayerRelay', 'Final playlist published');
     }
+    if (!this.closed && !this.webmEnded) {
+      this.webmEnded = true;
+      this.webmSubscribers.forEach((chain, connection) => {
+        const next = chain.then(() => connection.send({ data: '0\r\n\r\n' })).catch(() => {}).finally(() => {
+          this.webmSubscribers.delete(connection);
+          this.connections.delete(connection);
+          connection.close().catch(() => {});
+        });
+        this.webmSubscribers.set(connection, next);
+      });
+    }
   }
 
   isFinished(): boolean {
@@ -185,6 +220,10 @@ export class FragmentPlaylist {
 
   close(): void {
     this.closed = true;
+    this.webmEnded = true;
+    this.webmSubscribers.clear();
+    this.webmChunks = [];
+    this.webmInit = undefined;
     for (const connection of this.connections) {
       connection.close().catch(() => {});
     }
@@ -194,6 +233,52 @@ export class FragmentPlaylist {
     this.server.close().catch(() => {});
     if (this.cachePath) {
       fs.rmdir(this.cachePath).catch(() => {});
+    }
+  }
+
+  private async writeWebmChunk(connection: socket.TCPSocketConnection, bytes: Uint8Array): Promise<void> {
+    if (this.closed || bytes.byteLength === 0) {
+      return;
+    }
+    const payload = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer : bytes.slice().buffer;
+    await connection.send({ data: bytes.byteLength.toString(16) + '\r\n' });
+    await connection.send({ data: payload });
+    await connection.send({ data: '\r\n' });
+  }
+
+  private attachWebmSubscriber(connection: socket.TCPSocketConnection): void {
+    if (this.closed || !this.webmInit) {
+      connection.send({ data: 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' })
+        .catch(() => {}).finally(() => {
+          this.connections.delete(connection);
+          connection.close().catch(() => {});
+        });
+      return;
+    }
+    const initBytes = this.webmInit;
+    const existing = this.webmChunks.slice();
+    const header = 'HTTP/1.1 200 OK\r\nContent-Type: video/webm\r\nTransfer-Encoding: chunked\r\n' +
+      'Connection: close\r\nCache-Control: no-store\r\n\r\n';
+    const initialChain = (async (): Promise<void> => {
+      await connection.send({ data: header });
+      await this.writeWebmChunk(connection, initBytes);
+      for (let i = 0; i < existing.length; i++) {
+        await this.writeWebmChunk(connection, existing[i]);
+      }
+      if (this.webmEnded) {
+        await connection.send({ data: '0\r\n\r\n' });
+        this.webmSubscribers.delete(connection);
+        this.connections.delete(connection);
+        await connection.close().catch(() => {});
+      }
+    })().catch(() => {
+      this.webmSubscribers.delete(connection);
+      this.connections.delete(connection);
+      connection.close().catch(() => {});
+    });
+    if (!this.webmEnded) {
+      this.webmSubscribers.set(connection, initialChain);
     }
   }
 
@@ -208,9 +293,13 @@ export class FragmentPlaylist {
     const timeout = setTimeout(() => connection.close().catch(() => {}), 8000);
     connection.on('close', () => {
       clearTimeout(timeout);
+      this.webmSubscribers.delete(connection);
       this.connections.delete(connection);
     });
-    connection.on('error', () => connection.close().catch(() => {}));
+    connection.on('error', () => {
+      this.webmSubscribers.delete(connection);
+      connection.close().catch(() => {});
+    });
     connection.on('message', event => {
       if (handled) {
         return;
@@ -221,6 +310,12 @@ export class FragmentPlaylist {
         connection.close().catch(() => {});
       } else if (received.includes('\r\n\r\n')) {
         handled = true;
+        const reqMatch = /^(GET|HEAD) (\/[^ ]*) HTTP\/1\.[01]\r\n/.exec(received);
+        if (reqMatch && reqMatch[1] === 'GET' && reqMatch[2] === this.token + 'video.webm') {
+          clearTimeout(timeout);
+          this.attachWebmSubscriber(connection);
+          return;
+        }
         this.reply(connection, received).catch(() => {}).finally(() => {
           this.connections.delete(connection);
           connection.close().catch(() => {});

@@ -4,10 +4,14 @@ import { STREAM_QUALITIES } from './PlaybackPreferences';
 export interface StreamVideoFormat {
   itag: number;
   quality: string;
+  qualityLabel: string;
   height: number;
   fps: number;
   codec: string;
+  container: string;
   hdr: boolean;
+  lastModified: string;
+  xtags: string;
 }
 
 export interface PlayerState {

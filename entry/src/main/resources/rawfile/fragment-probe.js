@@ -342,8 +342,9 @@
         const itag = Number(item?.itag) || 0;
         if (itag <= 0 || seen.has(itag)) continue;
         const mime = typeof item?.mimeType === 'string' ? item.mimeType : '';
-        // SABR mp4ReadTrack 仅解封装 MP4（avc1/avc3/vpc1/vp09/av01），过滤非 MP4 容器避免选出不可播流。
-        if (!/^video\/mp4\b/i.test(mime)) continue;
+        const containerMatch = /^video\/(mp4|webm)\b/i.exec(mime);
+        if (!containerMatch) continue;
+        const container = containerMatch[1].toLowerCase();
         let codec = '';
         if (/\bavc[13]\b/i.test(mime)) codec = 'avc';
         else if (/\b(vp0?9|vpc1)\b/i.test(mime)) codec = 'vp9';
@@ -355,9 +356,12 @@
         const h = Number(item?.height) || qualityHeights[qualityTokens.indexOf(quality)] || 0;
         const fps = Number(item?.fps) || 30;
         const transfer = String(item?.colorInfo?.transferCharacteristics || '');
-        const label = String(item?.qualityLabel || '');
-        const hdr = /PQ|HLG|SMPTEST2084|ARIB_STD_B67/i.test(transfer) || /\bHDR\b/i.test(label);
-        result.push({ itag, quality, height: h, fps, codec, hdr });
+        const qualityLabel = String(item?.qualityLabel || '');
+        const hdr = /PQ|HLG|SMPTEST2084|ARIB_STD_B67/i.test(transfer) || /\bHDR\b/i.test(qualityLabel);
+        const lastModified = item?.lastModified !== undefined && item?.lastModified !== null
+          ? String(item.lastModified) : '';
+        const xtags = typeof item?.xtags === 'string' ? item.xtags : '';
+        result.push({ itag, quality, qualityLabel, height: h, fps, codec, container, hdr, lastModified, xtags });
       }
       return result;
     };
