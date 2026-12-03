@@ -106,6 +106,8 @@ target_link_libraries(mpv_napi
     native_media_core
     native_media_codecbase
     native_media_vdec
+    native_media_acodec
+    qos
     # OH_NativeWindow_GetSurfaceId — correlates the XComponent OHNativeWindow
     # pointer with its surfaceId so ApplyWindowOption can safely prefer the
     # pointer route (avoids HarmonyOS 6 EGL_BAD_MATCH black-video issue).

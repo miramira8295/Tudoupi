@@ -28,7 +28,8 @@ import { decodeChips, FeedChip, NO_HOME_RECOMMENDATIONS, PUBLIC_HOME, READ_CHIPS
   YOUTUBE_HOME } from '../feed/YouTubeFeed';
 import { NetworkProxyConfig, NetworkProxyStatus } from '../network/NetworkProxyConfig';
 import { ProxyHttp } from '../network/ProxyHttp';
-import { probeVideoSuperResolution } from '@yourpipe/libmpv-napi';
+import { probeVideoHwDecoders, probeVideoSuperResolution } from '@yourpipe/libmpv-napi';
+import { HdrSupport } from '../player/HdrSupport';
 import { SubtitleLlmConfig } from '../player/SubtitleLlmConfig';
 import { testLlmConnection } from '../player/SubtitleTranslator';
 import { PotTokenProvider } from '../player/PotTokenProvider';
@@ -162,6 +163,7 @@ struct Index {
   @StorageLink('srEnabled') srEnabled: boolean = false;
   /** 设备是否支持华为超分（VPE 细节增强）；进程内缓存探针。 */
   private srSupported: boolean = probeVideoSuperResolution();
+  @State hwCapSummary: string = '';
   @StorageLink('loginPlayback') loginPlayback: boolean = true;
   @State shortsError: boolean = false;
   @State shortsBusy: boolean = false;
@@ -387,8 +389,35 @@ struct Index {
       this.resumeEnabled = resume !== false;
       const hwdec = await this.appearance.get('hwdecEnabled', true);
       this.hwdecEnabled = hwdec !== false;
-      const sr = await this.appearance.get('srEnabled', false);
-      this.srEnabled = this.srSupported && sr === true;
+      try {
+        const hwCaps = probeVideoHwDecoders();
+        AppStorage.setOrCreate('hwCapProbed', true);
+        AppStorage.setOrCreate('hwCapAvc', hwCaps.avc);
+        AppStorage.setOrCreate('hwCapHevc', hwCaps.hevc);
+        AppStorage.setOrCreate('hwCapVp9', hwCaps.vp9);
+        AppStorage.setOrCreate('hwCapAv1', hwCaps.av1);
+        const list: string[] = [];
+        if (hwCaps.avc) {
+          list.push('H.264');
+        }
+        if (hwCaps.hevc) {
+          list.push('HEVC');
+        }
+        if (hwCaps.vp9) {
+          list.push('VP9');
+        }
+        if (hwCaps.av1) {
+          list.push('AV1');
+        }
+        this.hwCapSummary = list.join(' / ');
+        const hdrSupported = HdrSupport.screenSupportsVideoHdr();
+        AppStorage.setOrCreate('screenSupportsHdr', hdrSupported);
+        hilog.info(0, 'Startup', 'Device caps hw=[%{public}s] hdr=%{public}s sr=%{public}s',
+          this.hwCapSummary, `${hdrSupported}`, `${this.srSupported}`);
+      } catch (_) {
+      }
+      const sr = await this.appearance.get('srEnabled', this.srSupported);
+      this.srEnabled = this.srSupported && sr !== false;
       const loginPlayback = await this.appearance.get('loginPlayback', true);
       this.loginPlayback = loginPlayback !== false;
       const autoTranslate = await this.appearance.get('autoTranslate', true);
@@ -2112,7 +2141,13 @@ struct Index {
             Row({ space: 10 }) {
               Column({ space: 4 }) {
                 Text(tr('硬件解码', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                Text(tr('画面出现花屏或绿屏时，可尝试关闭后重新播放。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                if (this.hwdecEnabled) {
+                  Text(tr('已开启：仅显示并播放支持硬件解码的画质', this.uiLocale) +
+                    (this.hwCapSummary ? '（' + this.hwCapSummary + '）' : '')).fontSize(13).fontColor(MUTED)
+                } else {
+                  Text(tr('自动模式：优先硬件解码，不支持时走软解，并显示 VP9/AV1 等全部高画质。', this.uiLocale))
+                    .fontSize(13).fontColor(MUTED)
+                }
               }.alignItems(HorizontalAlign.Start).layoutWeight(1)
               Toggle({ type: ToggleType.Switch, isOn: this.hwdecEnabled }).selectedColor(this.accent)
                 .accessibilityText(tr('硬件解码', this.uiLocale)).onChange((enabled: boolean) => {

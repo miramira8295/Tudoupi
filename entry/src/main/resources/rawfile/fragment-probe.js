@@ -317,12 +317,79 @@
     const preferredQuality = params.get('appQuality') || globalThis.appPreferredQuality || '';
     let selectedQuality = '';
     let qualities = [];
+    let videoFormats = [];
+    const qualityOfFormat = (fmt) => {
+      if (typeof fmt?.quality === 'string' && qualityTokens.includes(fmt.quality)) {
+        return fmt.quality;
+      }
+      const w = Number(fmt?.width) || 0;
+      const h = Number(fmt?.height) || 0;
+      if (w <= 0 || h <= 0) return '';
+      const shortSide = Math.min(w, h);
+      const longSide = Math.max(w, h);
+      const nominalHeight = Math.max(shortSide, longSide * 9 / 16);
+      const idx = qualityHeights.findIndex(level => nominalHeight >= level * 0.96);
+      return idx >= 0 ? qualityTokens[idx] : '';
+    };
+    const readAdaptiveVideoFormats = () => {
+      const player = playerOf();
+      const resp = player?.getPlayerResponse?.() || globalThis.ytInitialPlayerResponse;
+      const raw = resp?.streamingData?.adaptiveFormats;
+      if (!Array.isArray(raw) || !raw.length) return [];
+      const seen = new Set();
+      const result = [];
+      for (const item of raw) {
+        const itag = Number(item?.itag) || 0;
+        if (itag <= 0 || seen.has(itag)) continue;
+        const mime = typeof item?.mimeType === 'string' ? item.mimeType : '';
+        const containerMatch = /^video\/(mp4|webm)\b/i.exec(mime);
+        if (!containerMatch) continue;
+        const container = containerMatch[1].toLowerCase();
+        let codec = '';
+        if (/\bavc[13]\b/i.test(mime)) codec = 'avc';
+        else if (/\b(vp0?9|vpc1)\b/i.test(mime)) codec = 'vp9';
+        else if (/\bav01\b/i.test(mime)) codec = 'av1';
+        if (!codec) continue;
+        const quality = qualityOfFormat(item);
+        if (!quality) continue;
+        seen.add(itag);
+        const h = Number(item?.height) || qualityHeights[qualityTokens.indexOf(quality)] || 0;
+        const fps = Number(item?.fps) || 30;
+        const transfer = String(item?.colorInfo?.transferCharacteristics || '');
+        const qualityLabel = String(item?.qualityLabel || '');
+        const hdr = /PQ|HLG|SMPTEST2084|ARIB_STD_B67/i.test(transfer) || /\bHDR\b/i.test(qualityLabel);
+        const lastModified = item?.lastModified !== undefined && item?.lastModified !== null
+          ? String(item.lastModified) : '';
+        const xtags = typeof item?.xtags === 'string' ? item.xtags : '';
+        result.push({ itag, quality, qualityLabel, height: h, fps, codec, container, hdr, lastModified, xtags });
+      }
+      return result;
+    };
+    const refreshVideoFormats = () => {
+      const parsed = readAdaptiveVideoFormats();
+      if (parsed.length && parsed.length !== videoFormats.length) {
+        videoFormats = parsed;
+      }
+      const merged = new Set(qualities);
+      for (const fmt of videoFormats) {
+        merged.add(fmt.quality);
+      }
+      const ordered = qualityTokens.filter(level => merged.has(level));
+      if (ordered.length && ordered.join(',') !== qualities.join(',')) {
+        qualities = ordered;
+      }
+    };
     const selectQuality = () => {
+      refreshVideoFormats();
       const player = playerOf();
       if (!player || typeof player.getAvailableQualityLevels !== 'function') return;
       const available = player.getAvailableQualityLevels();
       if (!Array.isArray(available) || !available.length) return;
-      const allowed = qualityTokens.filter(level => available.includes(level));
+      const merged = new Set(qualities);
+      for (const level of available) {
+        if (qualityTokens.includes(level)) merged.add(level);
+      }
+      const allowed = qualityTokens.filter(level => merged.has(level));
       if (allowed.length && allowed.join(',') !== qualities.join(',')) {
         qualities = allowed;
       }
@@ -340,46 +407,6 @@
             window.appRequestedVideoHeight = appliedHeight;
           }
         } catch (_) {}
-      }
-    };
-    // 真实视频格式清单：getAvailableQualityLevels 只反映页内 MSE 可播集合
-    // （ArkWeb 下封顶 1080p AVC、无 HDR 档），原生 SABR 管线能力更高，画质
-    // 菜单与 itag 选择须取自播放器响应的 adaptiveFormats（含 1440p+ 的
-    // VP9/AV1 与 HDR 档）。字段名压缩：i=itag h=height f=fps c=codec d=hdr(1=PQ 2=HLG)。
-    let videoFormats = '';
-    let formatsVideoId = '';
-    const refreshVideoFormats = () => {
-      const player = playerOf();
-      const response = player && typeof player.getPlayerResponse === 'function' ?
-        player.getPlayerResponse() : null;
-      const formats = response?.streamingData?.adaptiveFormats ||
-        globalThis.ytInitialPlayerResponse?.streamingData?.adaptiveFormats;
-      const videoId = response?.videoDetails?.videoId ||
-        globalThis.ytInitialPlayerResponse?.videoDetails?.videoId || '';
-      if (!Array.isArray(formats) || !formats.length || !videoId || videoId === formatsVideoId) return;
-      const seen = new Set();
-      const list = [];
-      for (const fmt of formats) {
-        const itag = Number(fmt?.itag) || 0;
-        const height = Number(fmt?.height) || 0;
-        const mime = typeof fmt?.mimeType === 'string' ? fmt.mimeType : '';
-        if (!itag || !height || !/^video\//i.test(mime)) continue;
-        if (seen.has(itag)) continue;
-        seen.add(itag);
-        let codec = 'other';
-        if (/av01/i.test(mime)) codec = 'av1';
-        else if (/vp0?9/i.test(mime)) codec = 'vp9';
-        else if (/avc[13]/i.test(mime)) codec = 'avc';
-        let hdr = 0;
-        const transfer = typeof fmt?.colorTransfer === 'string' ? fmt.colorTransfer : '';
-        if (transfer === 'smpte2084') hdr = 1;
-        else if (transfer === 'arib-std-b67') hdr = 2;
-        list.push({ i: itag, h: height, f: Number(fmt?.fps) || 0, c: codec, d: hdr });
-        if (list.length >= 24) break;
-      }
-      if (list.length) {
-        formatsVideoId = videoId;
-        videoFormats = JSON.stringify(list);
       }
     };
     addEventListener('loadedmetadata', selectQuality, true);
@@ -425,8 +452,8 @@
           duration: ready ? player.getDuration?.() || 0 : 0,
           error, rate: ready ? player.getPlaybackRate?.() || 1 : 1,
           rates: ready ? player.getAvailablePlaybackRates?.() || [1] : [1],
-          captionSize: -9, qualities, pipReady: false, videoCodec: 'avc',
-          videoFormats, pipStatus: '', pipDetail: '', pipSequence: 0 };
+          captionSize: -9, qualities, videoFormats, pipReady: false, videoCodec: 'avc',
+          pipStatus: '', pipDetail: '', pipSequence: 0 };
       },
       toggle() {
         const player = playerOf();
