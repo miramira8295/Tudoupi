@@ -11,16 +11,16 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want): void {
     initAppHilog(this.context);
     this.initEarlyLogRecording();
-    const source = want.parameters?.qtubeMseSource;
+    const source = want.parameters?.mseSource;
     const explicitProbe = this.context.applicationInfo.debug &&
       (source === 'youtube' || source === 'fixture' || source === 'rolling' || source === 'audio');
     const mseProbe = explicitProbe ? source : 'rolling';
-    AppStorage.setOrCreate('qtubeDeferredRelay', explicitProbe && source === 'audio');
-    AppStorage.setOrCreate('qtubeMseSource', mseProbe);
-    const video = want.parameters?.qtubeMseVideo;
-    AppStorage.setOrCreate('qtubeMseVideo',
+    AppStorage.setOrCreate('deferredRelay', explicitProbe && source === 'audio');
+    AppStorage.setOrCreate('mseSource', mseProbe);
+    const video = want.parameters?.mseVideo;
+    AppStorage.setOrCreate('mseVideo',
       (mseProbe === 'rolling' || mseProbe === 'audio') && typeof video === 'string' && /^[A-Za-z0-9_-]{11}$/.test(video) ? video : '');
-    AppStorage.setOrCreate('qtubeNativeProbe',
+    AppStorage.setOrCreate('nativeProbe',
       mseProbe !== '');
     AppStorage.setOrCreate('videoLinkFixture',
       this.context.applicationInfo.debug && want.parameters?.videoLinkFixture === true);
@@ -29,6 +29,8 @@ export default class EntryAbility extends UIAbility {
     if (this.context.applicationInfo.debug) {
       webview.WebviewController.setWebDebuggingAccess(true);
     }
+    // 提前加载 Web 引擎动态库（全局一次），冷启动首个 Web 组件挂载不再串行等待引擎初始化。
+    webview.WebviewController.initializeWebEngine();
     this.initNetworkProxy();
     SubtitleLlmConfig.init(this.context);
   }
@@ -53,20 +55,20 @@ export default class EntryAbility extends UIAbility {
       const cfg = NetworkProxyConfig.load();
       NetworkProxyConfig.applySystemAndProviders(cfg)
         .catch((e: Error) => {
-          hilog.warn(0x0, 'QtubeProxy', 'startup proxy apply failed: %{public}s', e.message);
+          hilog.warn(0x0, 'AppProxy', 'startup proxy apply failed: %{public}s', e.message);
         });
     } catch (e) {
-      hilog.warn(0x0, 'QtubeProxy', 'startup proxy init failed');
+      hilog.warn(0x0, 'AppProxy', 'startup proxy init failed');
     }
   }
 
   onForeground(): void {
-    AppStorage.setOrCreate('qtubeInBackground', false);
+    AppStorage.setOrCreate('inBackground', false);
     updateSystemUiLanguage(this.context);
   }
 
   onBackground(): void {
-    AppStorage.setOrCreate('qtubeInBackground', true);
+    AppStorage.setOrCreate('inBackground', true);
     webview.WebCookieManager.saveCookieAsync().catch(() => {
       hilog.warn(0x0, 'VideoLink', 'ArkWeb session could not be flushed');
     });

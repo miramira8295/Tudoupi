@@ -50,8 +50,8 @@ export const CONTENT_REGIONS: SettingChoice[] = [
 ];
 
 export function youtubeLocaleParams(): string {
-  const language = AppStorage.get<string>('qtubeContentLanguage') || '';
-  const region = AppStorage.get<string>('qtubeContentRegion') || '';
+  const language = AppStorage.get<string>('contentLanguage') || '';
+  const region = AppStorage.get<string>('contentRegion') || '';
   const query: string[] = [];
   if (language) {
     query.push('hl=' + encodeURIComponent(language));

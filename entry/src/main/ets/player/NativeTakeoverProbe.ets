@@ -6,10 +6,10 @@ import { common } from '@kit.AbilityKit';
 import { BackgroundPlayback } from './BackgroundPlayback';
 import { BusinessError } from '@kit.BasicServicesKit';
 
-const TAG = 'QtubeTakeover';
-const CONTROL = 'http://127.0.0.1:39334/qtube-bg-control.mp4';
-export const FRAGMENT_SOURCE = 'https://com.cex.qtube/qtube-fragment-probe.mp4';
-export const FRAGMENT_FIXTURE = 'http://127.0.0.1:39334/qtube-mse-control.html';
+const TAG = 'PlayerTakeover';
+const CONTROL = 'http://127.0.0.1:39334/app-bg-control.mp4';
+export const FRAGMENT_SOURCE = 'https://com.cex.tudoupi/app-fragment-probe.mp4';
+export const FRAGMENT_FIXTURE = 'http://127.0.0.1:39334/app-mse-control.html';
 export const FRAGMENT_VIDEO_ID = 'aqz-KE-bpKQ';
 
 export function probeNativeTakeover(handler: webview.NativeMediaPlayerHandler,
@@ -67,7 +67,7 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
     this.streamUrl = streamUrl;
     this.wantsPlay = streamUrl !== undefined && autoplay;
     this.ownsBackgroundSession = !background;
-    this.backgroundSession = background ?? new BackgroundPlayback(context, 'qtube-owns-background-control',
+    this.backgroundSession = background ?? new BackgroundPlayback(context, 'app-owns-background-control',
       playing => this.setPlayingFromSession(playing));
     this.open().catch((error: BusinessError) => this.reportError(error));
   }
@@ -112,7 +112,7 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
         this.preparePlayer(player).catch((error: BusinessError) => this.reportError(error));
       } else if (state === 'prepared') {
         if (!this.streamUrl) {
-          player.loop = AppStorage.get<string>('qtubeMseSource') !== 'youtube';
+          player.loop = AppStorage.get<string>('mseSource') !== 'youtube';
         }
         hilog.info(0x0, TAG, 'Native media %{public}dx%{public}d durationMs=%{public}d source=%{public}s',
           player.width, player.height, player.duration, this.streamUrl ? 'live-relay' : (this.fragments ? 'merged-fragments' : 'MP4'));
@@ -221,7 +221,7 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
 
   private notifyStarted(): void {
     const awaitingFrame = !this.handler && this.streamUrl && !this.hasVideoFrame &&
-      AppStorage.get<boolean>('qtubeInBackground') !== true;
+      AppStorage.get<boolean>('inBackground') !== true;
     if (this.hasStarted || !this.relayPlaying || awaitingFrame) {
       return;
     }
@@ -315,7 +315,7 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
     // ArkWeb reports its automatic pause separately from the background transition.
     clearTimeout(this.pauseTimer);
     this.pauseTimer = setTimeout(() => {
-      const inBackground = this.pageInBackground || AppStorage.get<boolean>('qtubeInBackground') === true;
+      const inBackground = this.pageInBackground || AppStorage.get<boolean>('inBackground') === true;
       hilog.info(0x0, TAG, 'ArkWeb pause background=%{public}d', inBackground ? 1 : 0);
       if (!inBackground) {
         this.pauseNative();

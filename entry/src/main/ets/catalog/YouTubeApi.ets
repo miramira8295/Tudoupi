@@ -92,7 +92,7 @@ export class YouTubeApi {
   async key(): Promise<string> {
     const key = this.fixture ? '' : await ApiKey.read();
     if (!this.fixture && !key) {
-      throw new Error('请先在「设置」添加 YouTube Data API Key');
+      throw new Error('请先在「设置」添加 API Key');
     }
     return key;
   }

@@ -34,7 +34,7 @@ export class FragmentPlaylist {
 
   constructor(cacheDirectory?: string) {
     if (cacheDirectory) {
-      const path = cacheDirectory + '/qtube-stream-' + util.generateRandomUUID();
+      const path = cacheDirectory + '/app-stream-' + util.generateRandomUUID();
       fs.mkdirSync(path);
       this.cachePath = path;
       this.keepTimeline = true;
@@ -79,7 +79,7 @@ export class FragmentPlaylist {
     this.sourceEnd += seconds;
     this.alongside += bytes.byteLength;
     this.ended = end;
-    hilog.info(0x0, 'QtubeRelay', 'Published media segment %{public}d through %{public}d ms, end=%{public}d',
+    hilog.info(0x0, 'PlayerRelay', 'Published media segment %{public}d through %{public}d ms, end=%{public}d',
       this.next - 1, Math.round(this.sourceEnd * 1000), end ? 1 : 0);
   }
 
@@ -126,7 +126,7 @@ export class FragmentPlaylist {
   finish(): void {
     if (!this.closed && !this.ended) {
       this.ended = true;
-      hilog.info(0x0, 'QtubeRelay', 'Final playlist published');
+      hilog.info(0x0, 'PlayerRelay', 'Final playlist published');
     }
   }
 
@@ -134,13 +134,42 @@ export class FragmentPlaylist {
     return this.ended;
   }
 
+  timelineEnd(): number {
+    return this.sourceEnd;
+  }
+
   hasStartupWindow(minimumSeconds: number = 12): boolean {
     return this.ended || this.items.reduce((seconds, item) => seconds + item.seconds, 0) >= minimumSeconds;
   }
 
+  publishedCount(): number {
+    return this.next;
+  }
+
+  // FFmpeg 的 HLS live 逻辑以 EXT-X-TARGETDURATION 为重载间隔，mpv 放行后
+  // 必须保证「窗口内可播时长 ≥ targetDuration」，否则首次耗尽分片后要等
+  // 一个完整的重载间隔才拿得到新分片，表现为起播后卡顿。窗口与 targetDuration
+  // 必须由同一份分片数据推导，保持 ahead = window - preroll ≥ target。
+  startupTargetDuration(): number {
+    let largest = 0;
+    for (const item of this.items) {
+      largest = Math.max(largest, Math.ceil(item.seconds));
+    }
+    return Math.min(8, Math.max(4, largest));
+  }
+
+  // 不额外 +1：targetDuration 按 ceil(分片时长) 取整，v1.0.12 实测直播
+  // 5.005s 分片 → target 6 → 阈值 6+3+1=10s，而两段分片只累计 9.94s，+1
+  // 冗余与 ceil 边界共同过冲，放行永远差一口气，用户盯冻结首帧 15s 后切
+  // 走。window = target + preroll 时 ahead = target（不变量取等号仍成立），
+  // ceil 相对真实分片时长的余量已留给 FFmpeg 的重载间隔。
+  startupWindowSeconds(preroll: number): number {
+    return Math.min(12, this.startupTargetDuration() + Math.max(0, preroll));
+  }
+
   beginNear(seconds: number, nativePlayback: boolean = false, preroll: number = 3): number {
     if (nativePlayback) {
-      this.targetDuration = Math.max(8, ...this.items.map(item => Math.ceil(item.seconds)));
+      this.targetDuration = this.startupTargetDuration();
     }
     const earliest = nativePlayback ? Math.max(0, seconds - preroll) : seconds;
     let index = 0;

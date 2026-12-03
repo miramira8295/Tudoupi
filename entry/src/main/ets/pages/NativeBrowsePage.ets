@@ -2,10 +2,11 @@ import { tr } from '../i18n/UiLanguage';
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '../utils/AppHilog';
-import { qtubeVideoCard } from '../components/VideoCard';
+import { videoCard } from '../components/VideoCard';
 import { HomeCache } from '../feed/HomeCache';
 import { HomeCard } from '../feed/HomeSnapshot';
-import { BrowseLink, BrowseSnapshot, decodeNativeBrowse, READ_NATIVE_BROWSE, ADVANCE_NATIVE_BROWSE, isNativeBrowsePath }
+import { BrowseLink, BrowseSnapshot, decodeNativeBrowse, READ_NATIVE_BROWSE, ADVANCE_NATIVE_BROWSE,
+  SUBSCRIBE_CHANNEL, UNSUBSCRIBE_CHANNEL, isNativeBrowsePath }
   from '../feed/NativeBrowseData';
 import { youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 
@@ -44,9 +45,70 @@ class BrowseCardRowSource implements IDataSource {
   }
 }
 
+const EMPTY_LINK: BrowseLink = { title: '', path: '', avatar: '' };
+
+/** 订阅频道头像行懒加载数据源，只挂载可见及缓存区的头像。 */
+class GuideChipSource implements IDataSource {
+  private chips: BrowseLink[] = [];
+  private listeners: DataChangeListener[] = [];
+
+  totalCount(): number {
+    return this.chips.length;
+  }
+
+  getData(index: number): Object {
+    return this.chips[index] ?? EMPTY_LINK;
+  }
+
+  replaceAll(chips: BrowseLink[]): void {
+    this.chips = chips;
+    for (const listener of this.listeners) {
+      listener.onDataReloaded();
+    }
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (!this.listeners.includes(listener)) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    this.listeners = this.listeners.filter((item: DataChangeListener): boolean => item !== listener);
+  }
+}
+
+@Component
+struct GuideChip {
+  @StorageProp('videoLinkAccent') accent: string = '#175EE8';
+  @Link channelPath: string;
+  link: BrowseLink = EMPTY_LINK;
+  onChipTap: (link: BrowseLink) => void = (_link: BrowseLink) => {};
+
+  private selected(): boolean {
+    return this.channelPath === this.link.path || this.channelPath.startsWith(this.link.path + '/');
+  }
+
+  build() {
+    Column({ space: 5 }) {
+      Stack() {
+        if (this.link.avatar) {
+          Image(this.link.avatar).width(56).height(56).borderRadius(28).objectFit(ImageFit.Cover)
+        } else {
+          Stack() {
+            SymbolGlyph($r('sys.symbol.person')).fontSize(23).fontColor([MUTED])
+          }.width(56).height(56).borderRadius(28).backgroundColor($r('app.color.page_raised'))
+        }
+      }.padding(2).borderRadius(30).border({ width: 1.5, color: this.selected() ? this.accent : Color.Transparent })
+      Text(this.link.title).fontSize(11).fontColor(this.selected() ? TEXT : MUTED).maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: 66 })
+    }.alignItems(HorizontalAlign.Center).onClick(() => this.onChipTap(this.link))
+  }
+}
+
 @Component
 export struct NativeBrowsePage {
-  @StorageProp('qtubeUiLocale') uiLocale: string = 'zh-Hans';
+  @StorageProp('uiLocale') uiLocale: string = 'zh-Hans';
   @Prop path: string;
   @Prop @Watch('onSectionChanged') section: string;
   @Prop bottomPadding: number = 16;
@@ -56,7 +118,11 @@ export struct NativeBrowsePage {
   @State message: string = '';
   @State channelPath: string = '';
   @State channelTabs: BrowseLink[] = [];
+  @State @Watch('onGuideChannelsChanged') guideChannels: BrowseLink[] = [];
+  @State channelSubscribed: boolean | undefined = undefined;
+  @State subscribeBusy: boolean = false;
   @State refreshing: boolean = false;
+  @StorageLink('subscriptionsDirty') @Watch('onSubscriptionsDirty') subscriptionsDirty: number = 0;
   onVideo: (card: HomeCard) => void = () => {};
   onBrowse: (path: string, title: string) => void = () => {};
   onSignIn: () => void = () => {};
@@ -66,11 +132,14 @@ export struct NativeBrowsePage {
   @BuilderParam mineSettings: () => void = this.emptySettings;
   private web: webview.WebviewController = new webview.WebviewController();
   private cardRowSource: BrowseCardRowSource = new BrowseCardRowSource();
+  private guideChipSource: GuideChipSource = new GuideChipSource();
   private cache?: HomeCache;
   private timer: number = -1;
   private generation: number = 0;
   private paging: boolean = false;
   private noMore: boolean = false;
+  private channelStage: number = 0;
+  private channelForced: boolean = false;
 
   aboutToAppear(): void {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
@@ -80,6 +149,9 @@ export struct NativeBrowsePage {
       this.cache.readBrowse(this.cacheKey()).then(snapshot => {
         if (generation === this.generation && !this.snapshot && snapshot) {
           this.snapshot = snapshot;
+          this.channelSubscribed = snapshot.subscribed;
+          this.mergeGuideChannels(snapshot.guideChannels);
+          this.promoteLastSubscribed();
         }
       }).catch(() => {});
     }
@@ -113,6 +185,13 @@ export struct NativeBrowsePage {
   }
 
   private refresh(forceNetwork: boolean = false): void {
+    if (this.section === 'subscriptions' && this.channelStage === 1) {
+      return;
+    }
+    if (this.section === 'subscriptions' && forceNetwork) {
+      this.channelStage = 0;
+      this.channelForced = true;
+    }
     const generation = ++this.generation;
     clearTimeout(this.timer);
     this.busy = true;
@@ -122,6 +201,9 @@ export struct NativeBrowsePage {
       this.cache?.readBrowse(this.cacheKey()).then(snapshot => {
         if (generation === this.generation && !this.snapshot && snapshot) {
           this.snapshot = snapshot;
+          this.channelSubscribed = snapshot.subscribed;
+          this.mergeGuideChannels(snapshot.guideChannels);
+          this.promoteLastSubscribed();
         }
       }).catch(() => {});
     }
@@ -159,18 +241,35 @@ export struct NativeBrowsePage {
         return;
       }
       if (data?.ready && (data.cards.length > 0 || data.links.length > 0 || attempt >= 8)) {
+        if (this.section === 'subscriptions' && this.channelStage === 1) {
+          this.readChannelList(data, attempt);
+          return;
+        }
         if (data.tabs?.length) {
           this.channelTabs = data.tabs;
+        }
+        if (this.section === 'subscriptions') {
+          this.mergeGuideChannels(data.guideChannels);
+          this.promoteLastSubscribed();
+          data.guideChannels = this.guideChannels;
         }
         if (this.section === 'search' || !this.snapshot || data.cards.length || data.links.length || data.title || !data.signedIn) {
           this.snapshot = data;
         }
-        hilog.info(0x0, 'QtubeBrowse', 'Rendered videos=%{public}d categories=%{public}d',
-          data.cards.length, this.channelTabs.length);
+        if (data.subscribed !== undefined) {
+          this.channelSubscribed = data.subscribed;
+        }
+        hilog.info(0x0, 'NativeBrowse', 'Rendered videos=%{public}d categories=%{public}d guide=%{public}d signedIn=%{public}s',
+          data.cards.length, this.channelTabs.length, this.guideChannels.length, String(data.signedIn));
         if (this.section === 'search' || data.cards.length || data.title || data.links.length) {
           this.cache?.replaceBrowse(this.cacheKey(), data).catch(() => {});
         }
         this.finish();
+        if (this.section === 'subscriptions' && this.channelStage === 0 && data.signedIn && !this.channelPath &&
+          (this.guideChannels.length <= 1 || this.channelForced ||
+            this.guideChannels.some((item: BrowseLink): boolean => !item.avatar))) {
+          this.startChannelListFetch();
+        }
         return;
       }
     } catch (_) {
@@ -185,7 +284,8 @@ export struct NativeBrowsePage {
 
   private async more(): Promise<void> {
     const before = this.snapshot;
-    if (this.section === 'mine' || !before || this.busy || this.paging || this.noMore || !before.cards.length) {
+    if (this.section === 'mine' || !before || this.busy || this.paging || this.noMore || !before.cards.length ||
+      (this.section === 'subscriptions' && this.channelStage === 1)) {
       return;
     }
     const generation = this.generation;
@@ -204,11 +304,11 @@ export struct NativeBrowsePage {
           const snapshot: BrowseSnapshot = {
             title: before.title, subtitle: before.subtitle, description: before.description, avatar: before.avatar,
             signedIn: before.signedIn, ready: before.ready, links: before.links, tabs: before.tabs,
-            cards: before.cards.concat(additional)
+            cards: before.cards.concat(additional), guideChannels: this.guideChannels
           };
           this.snapshot = snapshot;
           this.cache?.replaceBrowse(this.cacheKey(), snapshot).catch(() => {});
-          hilog.info(0x0, 'QtubeBrowse', 'Appended videos=%{public}d total=%{public}d', additional.length, snapshot.cards.length);
+          hilog.info(0x0, 'NativeBrowse', 'Appended videos=%{public}d total=%{public}d', additional.length, snapshot.cards.length);
           return;
         }
         if (withoutContinuation >= 4) {
@@ -240,6 +340,329 @@ export struct NativeBrowsePage {
     this.refresh();
   }
 
+  private selectAllChannels(): void {
+    if (!this.channelPath) {
+      return;
+    }
+    this.channelPath = '';
+    this.channelTabs = [];
+    this.snapshot = undefined;
+    this.refresh();
+  }
+
+  private selectGuideChannel(link: BrowseLink): void {
+    const suffix = /\/(?:videos|shorts|streams|playlists|featured|releases|podcasts)$/.test(link.path) ? '' : '/videos';
+    const target = link.path + suffix;
+    if (target === this.channelPath || !isNativeBrowsePath(target)) {
+      return;
+    }
+    this.channelPath = target;
+    this.channelTabs = [];
+    this.snapshot = undefined;
+    this.channelSubscribed = this.isRowChannel(this.normalizeChannel(target));
+    this.refresh();
+  }
+
+  private mergeGuideChannels(list: BrowseLink[] | undefined): void {
+    if (!list?.length) {
+      return;
+    }
+    const index = new Map<string, number>();
+    this.guideChannels.forEach((item: BrowseLink, position: number) => {
+      const key = this.normalizeChannel(item.path);
+      if (!index.has(key)) {
+        index.set(key, position);
+      }
+    });
+    let changed = false;
+    const added: BrowseLink[] = [];
+    for (const link of list) {
+      if (!link.path) {
+        continue;
+      }
+      const key = this.normalizeChannel(link.path);
+      const existing = index.get(key);
+      if (existing === undefined) {
+        index.set(key, -1);
+        added.push(link);
+        changed = true;
+      } else if (existing >= 0 && !this.guideChannels[existing].avatar && link.avatar) {
+        this.guideChannels[existing] = link;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.guideChannels = this.guideChannels.concat(added);
+    }
+  }
+
+  private startChannelListFetch(): void {
+    this.channelStage = 1;
+    try {
+      this.web.loadUrl(youtubeLocalizedUrl(BROWSE_ORIGIN + '/feed/channels'));
+      this.schedule(this.generation, 0);
+    } catch (_) {
+      this.channelStage = 2;
+    }
+  }
+
+  private readChannelList(data: BrowseSnapshot, attempt: number): void {
+    const found = data.links.filter((link: BrowseLink): boolean =>
+      /^\/(?:@|channel\/|c\/|user\/)/.test(link.path) && isNativeBrowsePath(link.path));
+    const withAvatar = found.filter((link: BrowseLink): boolean => Boolean(link.avatar)).length;
+    if (!(found.length && (withAvatar > 0 || attempt >= 8)) && attempt < 14) {
+      this.schedule(this.generation, attempt + 1);
+      return;
+    }
+    if (found.length || attempt >= 14) {
+      this.channelForced = false;
+      if (found.length) {
+        this.mergeGuideChannels(found);
+        this.promoteLastSubscribed();
+        this.persistGuideChannels();
+      }
+      const sample = found.find((link: BrowseLink): boolean => Boolean(link.avatar))?.avatar.slice(0, 80) ?? 'EMPTY';
+      hilog.info(0x0, 'NativeBrowse', 'Channel list fetched=%{public}d total=%{public}d avatars=%{public}d sample=%{public}s',
+        found.length, this.guideChannels.length, withAvatar, sample);
+      this.channelStage = 2;
+      try {
+        this.web.loadUrl(youtubeLocalizedUrl(BROWSE_ORIGIN + this.sourcePath()));
+      } catch (_) {
+        // The next interaction can reload the feed.
+      }
+    } else {
+      this.schedule(this.generation, attempt + 1);
+    }
+  }
+
+  private persistGuideChannels(): void {
+    if (this.section !== 'subscriptions') {
+      return;
+    }
+    const cache = this.cache;
+    if (!cache) {
+      return;
+    }
+    const key = this.path + '|' + youtubeLocaleParams();
+    const write = (base: BrowseSnapshot | undefined): void => {
+      if (!base) {
+        return;
+      }
+      const updated: BrowseSnapshot = {
+        title: base.title, subtitle: base.subtitle, description: base.description, avatar: base.avatar,
+        signedIn: base.signedIn, ready: base.ready, cards: base.cards, links: base.links,
+        tabs: base.tabs, guideChannels: this.guideChannels
+      };
+      cache.replaceBrowse(key, updated).catch(() => {});
+    };
+    if (!this.channelPath) {
+      write(this.snapshot);
+    } else {
+      cache.readBrowse(key).then(feed => write(feed)).catch(() => {});
+    }
+  }
+
+  /** 当前浏览的频道基础路径（/@x 或 /channel/UC…），非频道页返回空串。 */
+  private channelBasePath(): string {
+    const base = this.sourcePath().replace(/\/(?:videos|shorts|streams|playlists|featured|releases|podcasts)$/, '');
+    return /^\/(?:@[^/?#\s]+|(?:channel|c|user)\/[A-Za-z0-9_.%-]+)$/.test(base) ? base : '';
+  }
+
+  private normalizeChannel(path: string): string {
+    return path.replace(/\/(?:videos|shorts|streams|playlists|featured|releases|podcasts)$/, '');
+  }
+
+  private isRowChannel(base: string): boolean {
+    return this.guideChannels.some((item: BrowseLink): boolean => this.normalizeChannel(item.path) === base);
+  }
+
+  private applySubscribeState(subscribed: boolean): void {
+    const base = this.channelBasePath();
+    this.channelSubscribed = subscribed;
+    if (!base || this.section !== 'subscriptions') {
+      return;
+    }
+    if (subscribed) {
+      if (!this.isRowChannel(base) && this.snapshot) {
+        const entry: BrowseLink = { title: this.snapshot.title, path: base, avatar: this.snapshot.avatar };
+        this.guideChannels = [entry].concat(this.guideChannels);
+        this.persistGuideChannels();
+      }
+    } else {
+      const remaining = this.guideChannels.filter((item: BrowseLink): boolean => this.normalizeChannel(item.path) !== base);
+      if (remaining.length !== this.guideChannels.length) {
+        this.guideChannels = remaining;
+        this.persistGuideChannels();
+      }
+    }
+  }
+
+  /** 在隐藏 WebView 中切换频道订阅：先尝试 DOM 点击，失败后降级到 Innertube API，再回读 DOM 验证。 */
+  private async toggleSubscribe(): Promise<void> {
+    const base = this.channelBasePath();
+    if (this.subscribeBusy || !base || !this.snapshot?.signedIn || this.channelSubscribed === undefined) {
+      return;
+    }
+    const generation = this.generation;
+    const wasSubscribed = this.channelSubscribed === true;
+    const target = !wasSubscribed;
+    const script = wasSubscribed ? UNSUBSCRIBE_CHANNEL : SUBSCRIBE_CHANNEL;
+    this.subscribeBusy = true;
+    let acted = false;
+    let apiOk = false;
+    let flipped = false;
+    let lastSignal = '';
+    try {
+      for (let attempt = 0; attempt < 14 && generation === this.generation; attempt++) {
+        const signal = await this.web.runJavaScript(script);
+        lastSignal = signal.slice(0, 60);
+        if (signal.includes('api-ok')) {
+          acted = true;
+          apiOk = true;
+          break;
+        }
+        if (signal.includes('api-started') || signal.includes('api-pending')
+          || signal.includes('confirmed') || signal.includes('clicked') || signal.includes('menu-opened')) {
+          acted = true;
+        } else if (signal.includes('not-subscribed') || signal.includes('already-subscribed')) {
+          acted = true;
+          break;
+        } else {
+          break;
+        }
+        if (!flipped) {
+          this.channelSubscribed = target;
+          flipped = true;
+        }
+        await new Promise<void>(resolve => { setTimeout(resolve, 650); });
+      }
+      hilog.info(0x0, 'NativeBrowse', 'Subscribe phase1 acted=%{public}s api=%{public}s signal=%{public}s',
+        String(acted), String(apiOk), lastSignal);
+      if (!acted || generation !== this.generation) {
+        return;
+      }
+      this.channelSubscribed = target;
+      if (apiOk) {
+        this.applySubscribeState(target);
+        if (target) {
+          this.markChannelSubscribed();
+        }
+        if (this.section !== 'subscriptions') {
+          this.markSubscriptionsDirty();
+        }
+        hilog.info(0x0, 'NativeBrowse', 'Subscribe toggled to=%{public}s via api', String(target));
+        return;
+      }
+      for (let attempt = 0; attempt < 14 && generation === this.generation; attempt++) {
+        await new Promise<void>(resolve => { setTimeout(resolve, 800); });
+        if (generation !== this.generation) {
+          return;
+        }
+        const data = decodeNativeBrowse(await this.web.runJavaScript(this.browseScript()));
+        if (data?.ready && data.subscribed !== undefined) {
+          if (data.subscribed !== wasSubscribed) {
+            this.applySubscribeState(data.subscribed);
+            if (data.subscribed) {
+              this.markChannelSubscribed();
+            }
+            if (this.section !== 'subscriptions') {
+              this.markSubscriptionsDirty();
+            }
+            hilog.info(0x0, 'NativeBrowse', 'Subscribe toggled to=%{public}s', String(data.subscribed));
+            return;
+          }
+          if (attempt >= 6) {
+            break;
+          }
+        }
+      }
+      if (generation === this.generation) {
+        hilog.info(0x0, 'NativeBrowse', 'Subscribe verify timeout, revert');
+        this.channelSubscribed = wasSubscribed;
+      }
+    } catch (_) {
+      // A navigation can interrupt the automation; keep the previous state.
+    } finally {
+      this.subscribeBusy = false;
+    }
+  }
+
+  private onGuideChannelsChanged(): void {
+    this.guideChipSource.replaceAll(this.guideChannels);
+  }
+
+  /** 订阅状态在别处（观看页/频道页）变化后，本订阅页实例强制网络刷新头像行与列表。 */
+  private onSubscriptionsDirty(): void {
+    if (this.section !== 'subscriptions') {
+      return;
+    }
+    this.refresh(true);
+  }
+
+  /** 通知订阅页实例刷新：递增全局脏标记并失效订阅 Feed 磁盘缓存。 */
+  private markSubscriptionsDirty(): void {
+    AppStorage.setOrCreate('subscriptionsDirty', (AppStorage.get<number>('subscriptionsDirty') ?? 0) + 1);
+    this.cache?.removeBrowse('/feed/subscriptions|' + youtubeLocaleParams()).catch(() => {});
+  }
+
+  /** 记录最近订阅的频道（路径+名称+头像），订阅页据此将其头像置顶。 */
+  private markChannelSubscribed(): void {
+    const base = this.channelBasePath();
+    if (base) {
+      AppStorage.setOrCreate('lastSubscribedChannel', base);
+    }
+    if (this.snapshot?.title) {
+      AppStorage.setOrCreate('lastSubscribedTitle', this.snapshot.title);
+    }
+    if (this.snapshot?.avatar) {
+      AppStorage.setOrCreate('lastSubscribedAvatar', this.snapshot.avatar);
+    }
+  }
+
+  /** 将最近订阅的频道移到头像行最前（宽松匹配，未命中则前插），实现“新订阅靠前显示”。 */
+  private promoteLastSubscribed(): void {
+    if (this.section !== 'subscriptions') {
+      return;
+    }
+    const base = (AppStorage.get<string>('lastSubscribedChannel') ?? '')
+      .replace(/\/(?:videos|shorts|streams|playlists|featured|releases|podcasts)$/, '');
+    const title = AppStorage.get<string>('lastSubscribedTitle') ?? '';
+    const avatar = AppStorage.get<string>('lastSubscribedAvatar') ?? '';
+    if (!base && !title) {
+      return;
+    }
+    const fold = (value: string): string => value.trim().toLowerCase().replace(/\s+/g, ' ');
+    const wanted = fold(title);
+    const index = this.guideChannels.findIndex((item: BrowseLink): boolean =>
+      (base !== '' && this.normalizeChannel(item.path) === base) ||
+      (wanted !== '' && fold(item.title).indexOf(wanted) >= 0));
+    if (index === 0) {
+      return;
+    }
+    if (index > 0) {
+      const promoted = this.guideChannels[index];
+      const rest = this.guideChannels.slice(0, index).concat(this.guideChannels.slice(index + 1));
+      this.guideChannels = [promoted].concat(rest);
+      hilog.info(0x0, 'NativeBrowse', 'Promoted last subscribed channel=%{public}s', promoted.title);
+      this.persistGuideChannels();
+      return;
+    }
+    if (title && base) {
+      const entry: BrowseLink = { title, path: base, avatar };
+      this.guideChannels = [entry].concat(this.guideChannels);
+      hilog.info(0x0, 'NativeBrowse', 'Inserted last subscribed channel=%{public}s base=%{public}s', title, base);
+      this.persistGuideChannels();
+      return;
+    }
+    hilog.info(0x0, 'NativeBrowse', 'Promote miss base=%{public}s title=%{public}s first=%{public}s',
+      base, title, this.guideChannels.length ? this.guideChannels[0].title : '');
+  }
+
+  private guideChipKey(item: Object): string {
+    const link = item as BrowseLink;
+    return link.path + '|' + link.avatar;
+  }
+
   private rows(): HomeCard[][] {
     const cards = this.snapshot?.cards ?? [];
     const result: HomeCard[][] = [];
@@ -265,6 +688,44 @@ export struct NativeBrowsePage {
   /** 取回懒加载行数据（IDataSource 项统一为 Object，这里还原成卡片数组）。 */
   private rowCards(item: Object): HomeCard[] {
     return item as HomeCard[];
+  }
+
+  @Builder
+  guideAvatarChip(avatar: string, fallback: Resource, title: string, selected: boolean, onTap: () => void) {
+    Column({ space: 5 }) {
+      Stack() {
+        if (avatar) {
+          Image(avatar).width(56).height(56).borderRadius(28).objectFit(ImageFit.Cover)
+        } else {
+          Stack() {
+            SymbolGlyph(fallback).fontSize(23).fontColor([selected ? this.accent : MUTED])
+          }.width(56).height(56).borderRadius(28).backgroundColor($r('app.color.page_raised'))
+        }
+      }.padding(2).borderRadius(30).border({ width: 1.5, color: selected ? this.accent : Color.Transparent })
+      Text(title).fontSize(11).fontColor(selected ? TEXT : MUTED).maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: 66 })
+    }.alignItems(HorizontalAlign.Center).onClick(() => onTap())
+  }
+
+  @Builder
+  guideAvatarRow() {
+    List({ space: 10 }) {
+      ListItem() {
+        this.guideAvatarChip('', $r('sys.symbol.square_grid_2x2'), tr('全部', this.uiLocale),
+          !this.channelPath, () => this.selectAllChannels())
+      }
+      LazyForEach(this.guideChipSource, (item: Object) => {
+        ListItem() {
+          GuideChip({ link: item as BrowseLink, channelPath: this.channelPath,
+            onChipTap: (link: BrowseLink) => this.selectGuideChannel(link) })
+        }
+      }, (item: Object): string => this.guideChipKey(item))
+    }.listDirection(Axis.Horizontal)
+    .width('100%').height(96)
+    .cachedCount(4)
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
+    .padding({ left: 14, right: 16, top: 7, bottom: 8 })
   }
 
   @Builder
@@ -319,7 +780,7 @@ export struct NativeBrowsePage {
               }.width(52).height(52).borderRadius(13).backgroundColor($r('app.color.page_raised'))
             }
             Column({ space: 3 }) {
-              Text(this.snapshot?.title || tr('YouTube 账号', this.uiLocale)).fontSize(20).fontWeight(FontWeight.Bold).fontColor(TEXT)
+              Text(this.snapshot?.title || tr('账号', this.uiLocale)).fontSize(20).fontWeight(FontWeight.Bold).fontColor(TEXT)
                 .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
               if (this.snapshot?.subtitle) {
                 Text(this.snapshot.subtitle).fontSize(13).fontColor(MUTED).maxLines(1)
@@ -344,13 +805,32 @@ export struct NativeBrowsePage {
             Text(this.snapshot?.subtitle).fontSize(13).fontColor(MUTED).maxLines(2)
           }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        if (this.channelBasePath() && this.snapshot?.signedIn && this.channelSubscribed !== undefined) {
+          Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+            if (this.subscribeBusy) {
+              LoadingProgress().width(18).height(18).color(this.accent)
+            } else if (this.channelSubscribed) {
+              Row({ space: 5 }) {
+                SymbolGlyph($r('sys.symbol.bell')).fontSize(14).fontColor([MUTED])
+                Text(tr('已订阅', this.uiLocale)).fontSize(13).fontColor(MUTED)
+              }
+            } else {
+              Text(tr('订阅频道', this.uiLocale)).fontSize(13).fontColor(Color.White)
+            }
+          }.height(34).padding({ left: 14, right: 14 })
+          .backgroundColor(this.subscribeBusy || this.channelSubscribed ? $r('app.color.page_raised') : this.accent)
+          .accessibilityText(this.channelSubscribed ? tr('已订阅', this.uiLocale) : tr('订阅频道', this.uiLocale))
+          .onClick(() => {
+            this.toggleSubscribe();
+          })
+        }
       }.width('100%')
     }
     if (this.snapshot?.description) {
       Text(this.snapshot?.description).fontSize(13).fontColor(MUTED).width('100%').maxLines(4)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
-    if (this.section === 'subscriptions' && this.snapshot?.signedIn) {
+    if (this.section === 'subscriptions' && this.snapshot?.signedIn && !this.guideChannels.length) {
       Row() {
         this.linkButton({ title: tr('全部频道', this.uiLocale), path: '/feed/channels', avatar: '' })
       }.width('100%')
@@ -395,8 +875,12 @@ export struct NativeBrowsePage {
         })
         .width('100%').height('100%').opacity(0).hitTestBehavior(HitTestMode.None)
         .accessibilityLevel('no-hide-descendants')
-      Refresh({ refreshing: $$this.refreshing }) {
-        List({ space: 13 }) {
+      Column() {
+        if (this.section === 'subscriptions' && this.guideChannels.length) {
+          this.guideAvatarRow()
+        }
+        Refresh({ refreshing: $$this.refreshing }) {
+          List({ space: 13 }) {
           ListItem() {
             Column({ space: 13 }) {
               this.profileHeader()
@@ -416,7 +900,7 @@ export struct NativeBrowsePage {
                 } else if (!this.snapshot?.cards.length && !this.snapshot?.links.length &&
                   !this.snapshot?.signedIn && this.section === 'subscriptions' && !this.message) {
                   Text(tr('登录后查看你订阅的频道', this.uiLocale)).fontSize(14).fontColor(MUTED)
-                  Button(tr('登录 YouTube', this.uiLocale), { type: ButtonType.Capsule }).height(39).fontColor(Color.White)
+                  Button(tr('登录', this.uiLocale), { type: ButtonType.Capsule }).height(39).fontColor(Color.White)
                     .backgroundColor(this.accent).onClick(() => this.onSignIn())
                 } else if (!this.busy && this.snapshot && !this.snapshot.cards.length &&
                   !this.snapshot.links.length && !this.message) {
@@ -429,7 +913,7 @@ export struct NativeBrowsePage {
             ListItem() {
               Row({ space: 10 }) {
                 ForEach(this.rowCards(item), (card: HomeCard) => {
-                  Column() { qtubeVideoCard(card, () => this.openCard(card), 16 / 9, this.uiLocale) }.layoutWeight(1)
+                  Column() { videoCard(card, () => this.openCard(card), 16 / 9, this.uiLocale) }.layoutWeight(1)
                 }, (card: HomeCard) => card.id)
                 if (this.rowCards(item).length === 1) {
                   Blank().layoutWeight(1)
@@ -444,7 +928,8 @@ export struct NativeBrowsePage {
           .onDidScroll((scrollOffset: number, _scrollState: ScrollState) => {
             this.onFeedScroll(scrollOffset);
           })
-      }.width('100%').height('100%').onRefreshing(() => this.refresh(true))
+        }.width('100%').layoutWeight(1).onRefreshing(() => this.refresh(true))
+      }.width('100%').height('100%')
     }.width('100%').height('100%').backgroundColor($r('app.color.page_surface'))
   }
 }

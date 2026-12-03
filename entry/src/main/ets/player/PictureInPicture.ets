@@ -2,16 +2,16 @@ export const PIP_ORIGINS: string[] = ['https://www.youtube.com', 'https://www.yo
 
 export const PIP_FRAME_SCRIPT = `
 (() => {
-  const host = 'https://com.cex.qtube';
+  const host = 'https://com.cex.tudoupi';
   if (window.parent === window || !location.pathname.startsWith('/embed/')) return;
   if (new URLSearchParams(location.search).get('origin') !== host) return;
-  const send = (status, detail = '') => parent.postMessage({ qtubePip: status, detail }, host);
+  const send = (status, detail = '') => parent.postMessage({ appPip: status, detail }, host);
   const videoTypes = new Map();
   const isOtherVideoCodec = type => typeof type === 'string' &&
     (/^video\\/webm(?:\\s*;|\\s*$)/i.test(type) ||
       /(?:^|[\\s,="'])(?:vp0?[89]|av01|av1)(?=[.\\s,"';]|$)/i.test(type));
   const flags = new URLSearchParams(location.hash.slice(1));
-  if (flags.has('qtube-avc')) {
+  if (flags.has('app-avc')) {
     // Narrow the advertised formats for this embed; keep the engine's native AVC checks.
     const mediaSource = window.MediaSource;
     const isTypeSupported = mediaSource?.isTypeSupported;
@@ -62,8 +62,8 @@ export const PIP_FRAME_SCRIPT = `
     };
   }
 
-  const explicitQuality = flags.get('qtube-quality');
-  const preferredQuality = explicitQuality || globalThis.qtubePreferredQuality;
+  const explicitQuality = flags.get('app-quality');
+  const preferredQuality = explicitQuality || globalThis.appPreferredQuality;
   const qualities = ['highres', 'hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small', 'tiny'];
   let reportedLevels = '';
   let selectedQuality = '';
@@ -131,7 +131,7 @@ export const PIP_FRAME_SCRIPT = `
     }
   };
   addEventListener('message', e => {
-    if (e.origin === host && e.source === parent && e.data?.qtubePip === 'request') request();
+    if (e.origin === host && e.source === parent && e.data?.appPip === 'request') request();
   });
   addEventListener('click', e => {
     if (!(e.isTrusted && Date.now() <= armedUntil)) return;

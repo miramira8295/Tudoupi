@@ -26,7 +26,7 @@ const RAISED = $r('app.color.page_raised');
 
 @Component
 export struct SearchPage {
-  @StorageProp('qtubeUiLocale') uiLocale: string = 'zh-Hans';
+  @StorageProp('uiLocale') uiLocale: string = 'zh-Hans';
   @State input: string = '';
   @State submitted: string = '';
   @State filter: string = '';
@@ -106,11 +106,11 @@ export struct SearchPage {
         const words = result[1] as string[];
         this.suggestions = Array.isArray(words) ? words.filter(word => typeof word === 'string' && word.length > 0)
           .slice(0, 8) : [];
-        hilog.info(0, 'QtubeSearch', 'Suggestions count=%{public}d', this.suggestions.length);
+        hilog.info(0, 'SearchPage', 'Suggestions count=%{public}d', this.suggestions.length);
       }
     } catch (_) {
       if (generation === this.generation) {
-        hilog.warn(0, 'QtubeSearch', 'Suggestions unavailable');
+        hilog.warn(0, 'SearchPage', 'Suggestions unavailable');
       }
     } finally {
       if (this.request === request) {
@@ -172,7 +172,7 @@ export struct SearchPage {
   build() {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
-        TextInput({ placeholder: tr('搜索 YouTube', this.uiLocale), text: this.input })
+        TextInput({ placeholder: tr('搜索', this.uiLocale), text: this.input })
           .layoutWeight(1).height(42).fontColor(TEXT).backgroundColor(RAISED)
           .enterKeyType(EnterKeyType.Search).onChange(value => this.edit(value)).onSubmit(() => this.submit(this.input))
         Button(tr('搜索', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).height(42).fontColor(this.accent)

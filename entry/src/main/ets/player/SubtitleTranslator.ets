@@ -18,7 +18,7 @@ import { ProxyHttp } from '../network/ProxyHttp';
 import { SubtitleLlmConfig } from './SubtitleLlmConfig';
 import { SubtitleCue } from './SubtitleParser';
 
-const TAG = 'QtubeSubtitles';
+const TAG = 'Subtitles';
 const GTX_URL = 'https://translate.googleapis.com/translate_a/single';
 const MAX_BATCH_CUES = 50;
 const GTX_BATCH_CHARS = 1200;

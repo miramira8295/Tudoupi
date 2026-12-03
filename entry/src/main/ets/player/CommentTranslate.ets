@@ -5,7 +5,7 @@ import { ProxyHttp } from '../network/ProxyHttp';
 import { SubtitleLlmConfig } from './SubtitleLlmConfig';
 import { translateTextsWithLlm } from './SubtitleTranslator';
 
-const TAG = 'QtubeComments';
+const TAG = 'Comments';
 /** 主端点被 429 风控时换备用前端，两域名各自重试后再放弃。 */
 const GTX_ENDPOINTS: string[] = [
   'https://translate.googleapis.com/translate_a/single',

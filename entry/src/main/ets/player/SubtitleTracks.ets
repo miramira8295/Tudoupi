@@ -14,7 +14,7 @@ import { ProxyHttp } from '../network/ProxyHttp';
 import { youtubeLocalizedUrl } from './PlaybackPreferences';
 import { SubtitleCue, parseJson3Subtitles, parseVttSubtitles } from './SubtitleParser';
 
-const TAG = 'QtubeSubtitles';
+const TAG = 'Subtitles';
 const WATCH_URL = 'https://www.youtube.com/watch?v=';
 const INNERTUBE_ANDROID_URL = 'https://www.youtube.com/youtubei/v1/player?key=';
 const INNERTUBE_ANDROID_VERSION = '20.10.38';

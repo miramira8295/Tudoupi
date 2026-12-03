@@ -1,1 +1,1 @@
-{ "modelVersion": "6.0.0", "name": "entry", "version": "1.0.0", "dependencies": { "libqtube_player.so": "file:./src/main/cpp/types/libqtube_player" } }
+{ "modelVersion": "6.0.0", "name": "entry", "version": "1.0.0", "dependencies": { "@yourpipe/libmpv-napi": "file:../libmpv_napi" } }

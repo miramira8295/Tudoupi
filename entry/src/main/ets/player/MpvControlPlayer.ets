@@ -1,13 +1,40 @@
-import bridge from 'libqtube_player.so';
+import { MpvPlayerController, MediaStatus, PlaybackState, probeVideoSuperResolution } from '@yourpipe/libmpv-napi';
 import { hilog } from '../utils/AppHilog';
 import { image } from '@kit.ImageKit';
 import { BackgroundPlayback } from './BackgroundPlayback';
+import { HdrSupport } from './HdrSupport';
 
-const TAG = 'QtubeMpv';
+const TAG = 'MpvPlayer';
+
+function isPrivateDownload(url: string): boolean {
+  if (!url.startsWith('/data/storage/') || url.includes('/../')) {
+    return false;
+  }
+  const folder = '/files/downloads/';
+  const offset = url.lastIndexOf(folder);
+  if (offset < 0) {
+    return false;
+  }
+  const name = url.substring(offset + folder.length);
+  if (name.length !== 15 || name.substring(11) !== '.mp4') {
+    return false;
+  }
+  const id = name.substring(0, 11);
+  for (let i = 0; i < id.length; i++) {
+    const c = id.charAt(i);
+    const allowed = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c === '_' || c === '-';
+    if (!allowed) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export class MpvControlPlayer {
-  private id: number;
+  private controller: MpvPlayerController;
   private timer: number;
+  private active: boolean = false;
+  private failed: boolean = false;
   private playing: boolean = false;
   private wantsPlay: boolean;
   private clock: number;
@@ -20,6 +47,8 @@ export class MpvControlPlayer {
   private lastTickAt: number = 0;
   private lastTickPosition: number = 0;
   private started: boolean = false;
+  private ended: boolean = false;
+  private rateValue: number = 1;
   private base: number;
   private background?: BackgroundPlayback;
   private title: string = 'Tudoupi';
@@ -31,66 +60,134 @@ export class MpvControlPlayer {
   private droppedCount: number = 0;
   private decoderName: string = '';
   private formatName: string = '';
+  private sourceGammaName: string = '';
+  private sourcePrimariesName: string = '';
+  private targetGammaName: string = '';
+  private srSupported: boolean = false;
+  private srWanted: boolean = false;
+  private srEngaged: boolean = false;
   private onStarted?: () => void;
   private onCompleted?: () => void;
   private onFailure?: () => void;
 
   constructor(url: string, surfaceId: string, autoplay: boolean, base: number,
-    start: number, width: number, height: number, background?: BackgroundPlayback) {
+    start: number, width: number, height: number, background?: BackgroundPlayback, startPaused?: boolean) {
     this.base = base;
     this.background = background;
     this.surfaceWidth = width;
     this.surfaceHeight = height;
-    this.id = bridge.create(url, surfaceId, autoplay, Math.max(0, start - base), width, height);
     this.wantsPlay = autoplay;
     this.clock = base;
+    this.controller = new MpvPlayerController();
+    const allowed = surfaceId.length > 0 &&
+      (url.startsWith('http://127.0.0.1:') || isPrivateDownload(url));
+    if (allowed) {
+      this.active = true;
+      this.controller.setVideoSurfaceId(surfaceId);
+      if (width > 0 && height > 0) {
+        this.controller.setVideoSurfaceSize(width, height);
+      }
+      this.controller.setProperty('pause', autoplay && startPaused !== true ? 'no' : 'yes');
+      this.controller.setProperty('hwdec',
+        AppStorage.get<boolean>('hwdecEnabled') !== false ? 'ohcodec-copy' : 'no');
+      this.controller.setProperty('hr-seek', 'yes');
+      this.controller.setProperty('hr-seek-demuxer-offset', '7');
+      this.controller.setProperty('demuxer-readahead-secs', '12');
+      this.controller.setProperty('demuxer-lavf-o', 'live_start_index=0');
+      this.controller.setStatsObservationEnabled(true);
+      // 华为超分（VPE 细节增强）：设备支持且用户开启时接入链路，
+      // 不支持机型静默回退直连渲染。
+      this.srSupported = probeVideoSuperResolution();
+      this.srWanted = this.srSupported && AppStorage.get<boolean>('srEnabled') !== false;
+      if (this.srWanted) {
+        this.srEngaged = true;
+        this.controller.setSuperResolutionEnabled(true);
+      }
+      this.controller.setMedia(url, Math.max(0, Math.round((start - base) * 1000)));
+      hilog.info(0, TAG, 'Starting libmpv bridge, hwdec %{public}s, super resolution %{public}s',
+        AppStorage.get<boolean>('hwdecEnabled') !== false ? 'on' : 'off',
+        this.srWanted ? 'wanted' : 'off');
+    } else {
+      this.failed = true;
+      hilog.error(0, TAG, 'Rejected playback source');
+    }
     this.timer = setInterval(() => this.poll(), 150);
   }
 
   private poll(): void {
-    const sample = bridge.poll(this.id);
-    if (sample.error < 0) {
-      hilog.error(0, TAG, 'Native engine error %{public}d', sample.error);
+    if (this.failed || !this.active) {
       this.release();
       this.onFailure?.();
       return;
     }
-    if (sample.height > 0) {
-      this.height = sample.height;
-    }
-    if (sample.aspect > 0) {
-      this.aspect = sample.aspect;
-    }
-    this.cacheSec = sample.cacheDuration;
-    this.speedBps = sample.downloadSpeed;
-    this.bitrateBps = sample.videoBitrate;
-    this.fpsValue = sample.fps;
-    if (sample.videoWidth > 0) {
-      this.widthPx = sample.videoWidth;
-    }
-    this.droppedCount = sample.droppedFrames;
-    this.decoderName = sample.decoder;
-    this.formatName = sample.videoFormat;
-    if (sample.completed) {
-      clearInterval(this.timer);
-      this.playing = false;
-      this.onCompleted?.();
+    const status = this.controller.getMediaStatus();
+    if ((status & MediaStatus.Invalid) !== 0) {
+      hilog.error(0, TAG, 'Native engine entered invalid state');
+      this.release();
+      this.onFailure?.();
       return;
     }
-    if (!sample.started) {
+    const heightPx = parseInt(this.controller.getProperty('height'));
+    if (heightPx > 0) {
+      this.height = heightPx;
+    }
+    const widthPx = parseInt(this.controller.getProperty('width'));
+    if (widthPx > 0) {
+      this.widthPx = widthPx;
+      if (this.height > 0) {
+        this.aspect = widthPx / this.height;
+      }
+    }
+    this.cacheSec = parseFloat(this.controller.getProperty('demuxer-cache-duration')) || 0;
+    this.speedBps = parseInt(this.controller.getProperty('cache-speed')) || 0;
+    this.bitrateBps = parseInt(this.controller.getProperty('video-bitrate')) || 0;
+    this.fpsValue = parseFloat(this.controller.getProperty('container-fps')) || 0;
+    this.droppedCount = parseInt(this.controller.getProperty('frame-drop-count')) || 0;
+    this.decoderName = this.controller.getProperty('hwdec-current');
+    this.formatName = this.controller.getProperty('video-format');
+    // HDR 检测：源传递函数（video-params/gamma）、源色域（primaries）、
+    // 实际渲染目标传递函数（video-target-params/gamma，外部参数路径下为
+    // vo_ohos 打 HDR 标签后的 PQ/HLG；属性缺失时为空串）。
+    this.sourceGammaName = this.controller.getProperty('video-params/gamma');
+    this.sourcePrimariesName = this.controller.getProperty('video-params/primaries');
+    this.targetGammaName = this.controller.getProperty('video-target-params/gamma');
+    // 华为超分 HDR 门控：HDR 片源经 VPE 链路会丢失 HDR 送显标签（VPE 输入
+    // 面未按 HDR 标记），自动停用；回到 SDR 自动恢复。
+    const srEffective = this.srWanted && !HdrSupport.isHdrTransfer(this.sourceGammaName);
+    if (srEffective !== this.srEngaged) {
+      this.srEngaged = srEffective;
+      this.controller.setSuperResolutionEnabled(srEffective);
+      hilog.info(0, TAG, 'Super resolution %{public}s, source gamma %{public}s',
+        srEffective ? 'engaged' : 'released', this.sourceGammaName);
+    }
+    if ((status & MediaStatus.End) !== 0) {
+      if (!this.ended) {
+        this.ended = true;
+        this.playing = false;
+        this.onCompleted?.();
+      }
       return;
     }
-    this.clock = this.base + sample.position;
-    this.playing = !sample.paused && !sample.buffering;
+    this.ended = false;
+    const buffering = (status & MediaStatus.Buffering) !== 0;
+    const outputReady = (status & MediaStatus.Prepared) !== 0 && (status & MediaStatus.Buffered) !== 0 &&
+      (status & MediaStatus.Stalled) === 0 && !buffering;
+    if (!outputReady && !this.started) {
+      return;
+    }
+    const position = this.controller.getPosition() / 1000;
+    const paused = this.controller.getState() === PlaybackState.Paused;
+    this.clock = this.base + position;
+    this.playing = !paused && !buffering;
     if (this.playing) {
       const now = Date.now();
-      const mediaDelta = (sample.position - this.lastTickPosition) * 1000;
+      const mediaDelta = (position - this.lastTickPosition) * 1000;
       if (this.lastTickAt && mediaDelta - (now - this.lastTickAt) > 500) {
         hilog.warn(0, TAG, 'Playback clock jumped at %{public}d ms by %{public}d ms',
           Math.round(this.clock * 1000), Math.round(mediaDelta));
       }
       this.lastTickAt = now;
-      this.lastTickPosition = sample.position;
+      this.lastTickPosition = position;
     } else {
       this.lastTickAt = 0;
     }
@@ -104,7 +201,7 @@ export class MpvControlPlayer {
     if (this.clock - this.lastLog >= 3) {
       this.lastLog = this.clock;
       hilog.info(0, TAG, 'Position %{public}d ms, dropped frames %{public}d',
-        Math.round(this.clock * 1000), sample.droppedFrames);
+        Math.round(this.clock * 1000), this.droppedCount);
     }
   }
 
@@ -125,14 +222,50 @@ export class MpvControlPlayer {
   }
 
   setPlayingFromSession(playing: boolean): void {
-    if (this.id > 0 && bridge.setPlaying(this.id, playing)) {
-      this.wantsPlay = playing;
-      this.background?.update(playing, this.title);
+    if (!this.active) {
+      return;
     }
+    if (playing) {
+      this.controller.play();
+    } else {
+      this.controller.pause();
+    }
+    this.wantsPlay = playing;
+    this.background?.update(playing, this.title);
   }
 
   shouldPlay(): boolean {
     return this.wantsPlay;
+  }
+
+  seekTo(target: number, resume: boolean): boolean {
+    if (!this.active || !this.started) {
+      return false;
+    }
+    const positionMs = (target - this.base) * 1000;
+    if (!Number.isFinite(positionMs) || positionMs < 0) {
+      return false;
+    }
+    this.controller.seek(positionMs);
+    if (resume) {
+      this.controller.play();
+      this.wantsPlay = true;
+    }
+    this.ended = false;
+    this.lastTickAt = 0;
+    return true;
+  }
+
+  setRate(rate: number): void {
+    if (!this.active || !Number.isFinite(rate) || rate <= 0) {
+      return;
+    }
+    this.rateValue = rate;
+    this.controller.setPlaybackRate(rate);
+  }
+
+  rate(): number {
+    return this.rateValue;
   }
 
   isPlaying(): boolean {
@@ -140,15 +273,17 @@ export class MpvControlPlayer {
   }
 
   isActive(): boolean {
-    return this.id > 0;
+    return this.active;
   }
 
   resize(width: number, height: number): void {
-    if (this.id > 0 && (width !== this.surfaceWidth || height !== this.surfaceHeight) &&
-      bridge.resize(this.id, width, height)) {
-      this.surfaceWidth = width;
-      this.surfaceHeight = height;
+    if (!this.active || width <= 0 || height <= 0 ||
+      (width === this.surfaceWidth && height === this.surfaceHeight)) {
+      return;
     }
+    this.controller.setVideoSurfaceSize(width, height);
+    this.surfaceWidth = width;
+    this.surfaceHeight = height;
   }
 
   videoAspect(): number {
@@ -156,9 +291,11 @@ export class MpvControlPlayer {
   }
 
   setCover(enabled: boolean): void {
-    if (this.id > 0 && this.cover !== enabled && bridge.setCover(this.id, enabled)) {
-      this.cover = enabled;
+    if (!this.active || this.cover === enabled) {
+      return;
     }
+    this.controller.setProperty('panscan', enabled ? '1' : '0');
+    this.cover = enabled;
   }
 
   videoHeight(): number {
@@ -197,6 +334,23 @@ export class MpvControlPlayer {
     return this.formatName;
   }
 
+  sourceGamma(): string {
+    return this.sourceGammaName;
+  }
+
+  sourcePrimaries(): string {
+    return this.sourcePrimariesName;
+  }
+
+  targetGamma(): string {
+    return this.targetGammaName;
+  }
+
+  /** 华为超分链路当前是否实际生效（读 native 虚拟属性，失败回退后为 false）。 */
+  superResolutionEngaged(): boolean {
+    return this.active && this.controller.getProperty('super-resolution') === 'on';
+  }
+
   currentTime(): number {
     return this.clock;
   }
@@ -208,9 +362,9 @@ export class MpvControlPlayer {
 
   release(): void {
     clearInterval(this.timer);
-    if (this.id > 0) {
-      bridge.release(this.id);
-      this.id = 0;
+    if (this.active) {
+      this.controller.dispose();
+      this.active = false;
     }
   }
 }

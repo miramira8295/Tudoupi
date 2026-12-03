@@ -4,7 +4,7 @@ import { util } from '@kit.ArkTS';
 import { hilog } from '../utils/AppHilog';
 
 const LOG_DOMAIN = 0xFF00;
-const LOG_TAG = 'QtubeProxy';
+const LOG_TAG = 'AppProxy';
 
 class BridgeLogger {
   debug(tagOrMessage: string, message?: string): void {

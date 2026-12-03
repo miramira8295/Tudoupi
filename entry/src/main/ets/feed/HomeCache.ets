@@ -82,6 +82,16 @@ export class HomeCache {
     }
   }
 
+  async removeBrowse(path: string): Promise<void> {
+    try {
+      const db = await this.db;
+      await db.executeSql('DELETE FROM home_snapshots WHERE category = ?', ['browse:' + path]);
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.warn(0x0, 'HomeCache', 'remove browse %{public}s failed: %{public}s', path, err.message ?? String(error));
+    }
+  }
+
   async replace(category: string, snapshot: HomeSnapshot): Promise<void> {
     try {
       const db = await this.db;

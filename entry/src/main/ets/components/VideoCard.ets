@@ -7,7 +7,7 @@ const SURFACE = '#FFFFFF';
 const LIGHT = $r('app.color.page_raised');
 
 @Builder
-export function qtubeVideoCard(card: HomeCard, open: () => void, aspect: number = 16 / 9, locale: string = '') {
+export function videoCard(card: HomeCard, open: () => void, aspect: number = 16 / 9, locale: string = '') {
   Column({ space: 4 }) {
     Stack({ alignContent: Alignment.BottomEnd }) {
       Image(card.image).width('100%').height('100%').objectFit(ImageFit.Cover).alt(card.title)

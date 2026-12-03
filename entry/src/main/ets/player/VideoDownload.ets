@@ -44,7 +44,7 @@ export class VideoDownload {
         if (duration > 0 && Number.isFinite(duration)) {
           for (let index = 0; index < 5 && !this.cancelled; index++) {
             const packet = decodedArray(await controller.runJavaScript(
-              'JSON.stringify(window.qtubeRollingProbe?.next(' + duration.toString() + ') ?? [])'));
+              'JSON.stringify(window.appRollingProbe?.next(' + duration.toString() + ') ?? [])'));
             const size = Number(packet[0]);
             if (size === 0 && packet[3] === true && started) {
               return duration;
@@ -57,7 +57,7 @@ export class VideoDownload {
             }
             for (let start = 0; start < size && !this.cancelled; start += 128 * 1024) {
               const length = Math.min(128 * 1024, size - start);
-              const bytes = (await controller.runJavaScriptExt('window.qtubeRollingProbe.read(' +
+              const bytes = (await controller.runJavaScriptExt('window.appRollingProbe.read(' +
                 start.toString() + ',' + length.toString() + ')')).getArrayBuffer();
               if (bytes.byteLength !== length || await fs.write(file.fd, bytes, { offset }) !== length) {
                 throw new Error('Incomplete video write');
@@ -67,7 +67,7 @@ export class VideoDownload {
             if (this.cancelled) {
               return 0;
             }
-            await controller.runJavaScript('window.qtubeRollingProbe.commit()');
+            await controller.runJavaScript('window.appRollingProbe.commit()');
             started = true;
             updatedAt = Date.now();
             collected += Number(packet[1]);
@@ -77,7 +77,7 @@ export class VideoDownload {
             }
           }
           if (started) {
-            await controller.runJavaScript('window.qtubeIdleSource?.();window.qtubeRollingProbe?.requestMore(' +
+            await controller.runJavaScript('window.appIdleSource?.();window.appRollingProbe?.requestMore(' +
               collected.toString() + ',' + duration.toString() + ')');
           }
         }
@@ -110,7 +110,7 @@ export class VideoDownload {
         return false;
       }
       progress(100);
-      await this.library.save(this.tempPath, id, title || 'YouTube 视频', channel, duration);
+      await this.library.save(this.tempPath, id, title || '视频', channel, duration);
       return true;
     } finally {
       await fs.unlink(this.tempPath).catch(() => {});

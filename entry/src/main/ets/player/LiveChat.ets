@@ -54,7 +54,7 @@ export function readLiveChatContinuation(): string {
 /** 在 watch 页上下文里轮询 get_live_chat（kick 脚本，结果写入 window 变量后由宿主轮询取回）。 */
 export function fetchLiveChat(continuation: string): string {
   return `(() => {
-  const token = 'qtubeLiveChatResult';
+  const token = 'liveChatResult';
   window[token] = '';
   const done = value => { window[token] = value; };
   const cfg = window.ytcfg;
@@ -181,7 +181,7 @@ export function fetchLiveChat(continuation: string): string {
     return JSON.stringify({ status: 'ok', messages: messages, deletedIds: deletedIds,
       continuation: continuation || reload, reloadContinuation: reload, timeoutMs: timeoutMs });
   };
-  const seq = window.qtubeLiveChatSeq = (window.qtubeLiveChatSeq || 0) + 1;
+  const seq = window.appLiveChatSeq = (window.appLiveChatSeq || 0) + 1;
   const abort = typeof AbortController === 'function' ? new AbortController() : null;
   const abortTimer = abort ? setTimeout(() => { try { abort.abort(); } catch (_) {} }, 10000) : 0;
   fetch('/youtubei/v1/live_chat/get_live_chat?key=' + encodeURIComponent(key) +
@@ -192,8 +192,8 @@ export function fetchLiveChat(continuation: string): string {
     body: JSON.stringify({ context: context, continuation: ${JSON.stringify(continuation)} }),
     signal: abort ? abort.signal : undefined
   }).then(response => response.text())
-    .then(raw => { if (window.qtubeLiveChatSeq === seq) done(compute(raw)); })
-    .catch(() => { if (window.qtubeLiveChatSeq === seq) done('unavailable'); })
+    .then(raw => { if (window.appLiveChatSeq === seq) done(compute(raw)); })
+    .catch(() => { if (window.appLiveChatSeq === seq) done('unavailable'); })
     .finally(() => { if (abortTimer) clearTimeout(abortTimer); });
   return 'kicked';
 })()`;
@@ -220,15 +220,15 @@ export function readLiveViewerCount(): string {
 /** 在独立 live_chat 页面输入框中代发消息（kick 脚本，结果写入 window 变量）。 */
 export function sendLiveChatMessage(message: string): string {
   return `(() => {
-  const token = 'qtubeLiveSendResult';
+  const token = 'liveSendResult';
   window[token] = '';
   const done = value => { window[token] = value; };
-  const seq = window.qtubeLiveSendSeq = (window.qtubeLiveSendSeq || 0) + 1;
-  const guard = value => { if (window.qtubeLiveSendSeq === seq) done(value); };
+  const seq = window.appLiveSendSeq = (window.appLiveSendSeq || 0) + 1;
+  const guard = value => { if (window.appLiveSendSeq === seq) done(value); };
   const signInLink = document.querySelector('a[href*="accounts.google.com"]');
   if (signInLink) { guard('sign-in'); return 'kicked'; }
   const attemptSend = attempt => {
-    if (window.qtubeLiveSendSeq !== seq) return;
+    if (window.appLiveSendSeq !== seq) return;
     const input = document.querySelector('div#input[contenteditable="true"]');
     if (!input) {
       if (attempt >= 10) {
@@ -247,7 +247,7 @@ export function sendLiveChatMessage(message: string): string {
         return;
       }
       const clickSend = tryCount => {
-        if (window.qtubeLiveSendSeq !== seq) return;
+        if (window.appLiveSendSeq !== seq) return;
         const send = document.querySelector('#send-button button');
         if (!send) {
           if (tryCount >= 10) {
@@ -267,7 +267,7 @@ export function sendLiveChatMessage(message: string): string {
         }
         send.click();
         setTimeout(() => {
-          if (window.qtubeLiveSendSeq !== seq) return;
+          if (window.appLiveSendSeq !== seq) return;
           guard('sent');
         }, 300);
       };

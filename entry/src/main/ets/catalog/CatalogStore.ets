@@ -123,7 +123,7 @@ export class CatalogStore {
   }
 
   async favorites(): Promise<Video[]> {
-    return this.read("SELECT f.id, COALESCE(v.title, 'YouTube 视频'), COALESCE(v.channel, f.id), " +
+    return this.read("SELECT f.id, COALESCE(v.title, '视频'), COALESCE(v.channel, f.id), " +
       "COALESCE(v.thumbnail, ''), COALESCE(v.duration, ''), COALESCE(v.kids, 1) FROM favorites f " +
       'LEFT JOIN videos v ON f.id = v.id AND v.saved > ? ORDER BY f.saved DESC', [Date.now() - MAX_AGE_MS]);
   }

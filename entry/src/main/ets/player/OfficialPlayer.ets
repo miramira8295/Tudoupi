@@ -1,3 +1,4 @@
+import { hilog } from '../utils/AppHilog';
 import { STREAM_QUALITIES } from './PlaybackPreferences';
 
 export interface PlayerState {
@@ -15,14 +16,40 @@ export interface PlayerState {
   pipStatus: string;
   pipDetail: string;
   pipSequence: number;
+  adInfo?: string;
 }
 
-export const READ_PLAYER = 'JSON.stringify(window.videoLinkPlayer?.state() || null)';
+// 轮询时顺带排水 watch 页 fragment-probe 收集的 APPDIAG 行（window.__appDiagDrain），
+// 经包装 hilog 同时进系统日志与应用内「记录日志」导出文件；无 drain 的页面 d 为空串。
+// a = window.__appAdInfo：贴片遥测 '<贴片已持续ms>,<是否见过跳过按钮>'，无贴片为空串。
+export const READ_PLAYER = 'JSON.stringify({p: window.videoLinkPlayer?.state() || null,'
+  + 'd: typeof window.__appDiagDrain === "function" ? window.__appDiagDrain() : "",'
+  + 'a: window.__appAdInfo || ""})';
+
+interface PlayerEnvelope {
+  p: PlayerState | null;
+  d: string;
+  a: string;
+}
 
 export function decodePlayer(value: string): PlayerState | undefined {
   try {
     const body = value.startsWith('"') ? JSON.parse(value) as string : value;
-    return (JSON.parse(body) as PlayerState | null) ?? undefined;
+    const envelope = JSON.parse(body) as PlayerEnvelope;
+    const diag = envelope.d ?? '';
+    if (diag.length > 0) {
+      const lines = diag.split('\n');
+      for (const line of lines) {
+        if (line.length > 0) {
+          hilog.info(0x0, 'APPDIAG', '%{public}s', line);
+        }
+      }
+    }
+    const state = envelope.p ?? undefined;
+    if (state && (envelope.a ?? '').length > 0) {
+      state.adInfo = envelope.a;
+    }
+    return state;
   } catch (_) {
     return undefined;
   }
@@ -34,10 +61,10 @@ export function playerPage(id: string, host: string, origin: string, officialCon
   const requestedHeight = Number.parseInt(STREAM_QUALITIES.find(option => option.value === quality)?.label || '0');
   const flags: string[] = [];
   if (preferAvc) {
-    flags.push('qtube-avc');
+    flags.push('app-avc');
   }
   if (quality) {
-    flags.push('qtube-quality=' + encodeURIComponent(quality));
+    flags.push('app-quality=' + encodeURIComponent(quality));
   }
   const src = host + '/embed/' + id + '?enablejsapi=1&amp;playsinline=1&amp;origin=' +
     encodeURIComponent(origin) + '&amp;start=' + Math.floor(start).toString() +
@@ -48,19 +75,19 @@ export function playerPage(id: string, host: string, origin: string, officialCon
 <html><head><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <style>html,body,iframe{width:100%;height:100%;margin:0;border:0;display:block;background:#000}body{overflow:hidden}</style></head>
-<body><iframe id="player" src="${src}" title="YouTube" allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+<body><iframe id="player" src="${src}" title="播放器" allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
   referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
 <script>
-window.qtubeRequestedVideoHeight = ${requestedHeight};
-window.qtubeRequestedVideoStart = ${desiredPosition};
-window.qtubeFileDownload = ${fileDownload};
+window.appRequestedVideoHeight = ${requestedHeight};
+window.appRequestedVideoStart = ${desiredPosition};
+window.appFileDownload = ${fileDownload};
 const iframe = document.getElementById('player');
 const embedHost = ${JSON.stringify(host)};
 let qualities = [];
 let videoCodec = '', pipReady = false, pipStatus = '', pipDetail = '', pipSequence = 0;
 window.addEventListener('message', event => {
   if (event.source !== iframe.contentWindow || event.origin !== embedHost) return;
-  const status = event.data?.qtubePip;
+  const status = event.data?.appPip;
   if (status === 'codec') {
     videoCodec = ['avc', 'vp9', 'av1'].includes(event.data.detail) ? event.data.detail : 'other';
   } else if (status === 'qualities' && typeof event.data.detail === 'string') {
@@ -75,7 +102,7 @@ window.addEventListener('message', event => {
 });
 const sourceOnly = ${sourceOnly};
 let sourceViewportLocked = false;
-window.qtubeIdleSource = () => {
+window.appIdleSource = () => {
   if (sourceOnly && ready && !sourceViewportLocked) {
     sourceViewportLocked = true;
     player.pauseVideo();
@@ -96,14 +123,14 @@ window.addEventListener('resize', fitPlayer);
 fitPlayer();
 let player, ready = false, error = 0;
 let sourcePlaybackTimer;
-window.qtubeSeekSourceForQuality = seconds => {
+window.appSeekSourceForQuality = seconds => {
   if (sourceOnly && ready && !sourceViewportLocked && Number.isFinite(seconds)) {
     player.mute();
     player.seekTo(seconds, true);
   }
 };
-window.qtubeRequestMore = (seconds, refill = false) => {
-  if (!ready || (!sourceViewportLocked && !document.getElementById('qtubeNativeRelay'))) return;
+window.appRequestMore = (seconds, refill = false) => {
+  if (!ready || (!sourceViewportLocked && !document.getElementById('appNativeRelay'))) return;
   if (sourceOnly) {
     player.pauseVideo();
     player.seekTo(seconds, true);
@@ -120,12 +147,12 @@ window.qtubeRequestMore = (seconds, refill = false) => {
   }
 };
 let foregroundPlayer, handoffTimer;
-window.qtubeStartRelay = url => {
-  if (!ready || document.getElementById('qtubeNativeRelay')) return false;
+window.appStartRelay = url => {
+  if (!ready || document.getElementById('appNativeRelay')) return false;
   const previous = window.videoLinkPlayer;
   foregroundPlayer = previous;
   const video = document.createElement('video');
-  video.id = 'qtubeNativeRelay';
+  video.id = 'appNativeRelay';
   video.playsInline = true;
   video.autoplay = true;
   video.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;background:#000';
@@ -144,20 +171,20 @@ window.qtubeStartRelay = url => {
   video.src = url;
   video.play().catch(() => {});
   handoffTimer = setTimeout(() => {
-    if (document.hidden && document.getElementById('qtubeNativeRelay') === video &&
+    if (document.hidden && document.getElementById('appNativeRelay') === video &&
         player.getPlayerState() === 2 && !player.isMuted()) player.playVideo();
   }, 160);
   return true;
 };
-window.qtubeCommitBackground = (nativeSurface = false) => {
+window.appCommitBackground = (nativeSurface = false) => {
   clearTimeout(handoffTimer);
-  if (!ready || (!nativeSurface && !document.getElementById('qtubeNativeRelay'))) return false;
+  if (!ready || (!nativeSurface && !document.getElementById('appNativeRelay'))) return false;
   sourceViewportLocked = nativeSurface;
   player.mute();
   player.pauseVideo();
   return true;
 };
-window.qtubePrepareForeground = (seconds, playing) => {
+window.appPrepareForeground = (seconds, playing) => {
   clearTimeout(handoffTimer);
   if (!foregroundPlayer || !ready) return false;
   player.mute();
@@ -166,23 +193,23 @@ window.qtubePrepareForeground = (seconds, playing) => {
   else player.pauseVideo();
   return true;
 };
-window.qtubeCommitForeground = (seconds, playing) => {
+window.appCommitForeground = (seconds, playing) => {
   if (!foregroundPlayer || !ready) return false;
   const state = player.getPlayerState();
   if ((playing ? state !== 1 : state !== 2 && state !== 5) ||
       Math.abs(player.getCurrentTime() - seconds) > 2) return false;
-  window.qtubeRollingProbe?.restart(seconds);
+  window.appRollingProbe?.restart(seconds);
   window.videoLinkPlayer = foregroundPlayer;
   foregroundPlayer = undefined;
   if (playing) player.unMute();
-  document.getElementById('qtubeNativeRelay')?.remove();
+  document.getElementById('appNativeRelay')?.remove();
   return true;
 };
-window.qtubeRelayDuration = () => ready ? player.getDuration() : 0;
-window.qtubeRelayTime = () => document.getElementById('qtubeNativeRelay')?.currentTime || 0;
-window.qtubeStopRelay = () => {
+window.appRelayDuration = () => ready ? player.getDuration() : 0;
+window.appRelayTime = () => document.getElementById('appNativeRelay')?.currentTime || 0;
+window.appStopRelay = () => {
   clearTimeout(handoffTimer);
-  const video = document.getElementById('qtubeNativeRelay');
+  const video = document.getElementById('appNativeRelay');
   const time = video?.currentTime || 0;
   video?.remove();
   return time;
@@ -197,7 +224,7 @@ window.videoLinkPlayer = {
       videoCodec, qualities, pipReady, pipStatus, pipDetail, pipSequence };
   },
   requestPip() {
-    iframe.contentWindow?.postMessage({ qtubePip: 'request' }, embedHost);
+    iframe.contentWindow?.postMessage({ appPip: 'request' }, embedHost);
   },
   toggle() {
     if (!ready) return false;

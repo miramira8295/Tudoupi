@@ -27,9 +27,9 @@ export class SubtitleLlmConfig {
       return;
     }
     try {
-      SubtitleLlmConfig.store = preferences.getPreferencesSync(context, { name: 'qtube-subtitles' });
+      SubtitleLlmConfig.store = preferences.getPreferencesSync(context, { name: 'app-subtitles' });
     } catch (e) {
-      hilog.warn(0x0, 'QtubeSubtitles', 'subtitle llm preferences unavailable: %{public}s',
+      hilog.warn(0x0, 'Subtitles', 'subtitle llm preferences unavailable: %{public}s',
         e instanceof Error ? e.message : String(e));
     }
   }
@@ -49,7 +49,7 @@ export class SubtitleLlmConfig {
       cfg.model = store.getSync(KEY_MODEL, cfg.model) as string;
       cfg.apiKey = store.getSync(KEY_API_KEY, cfg.apiKey) as string;
     } catch (e) {
-      hilog.warn(0x0, 'QtubeSubtitles', 'subtitle llm config load failed: %{public}s',
+      hilog.warn(0x0, 'Subtitles', 'subtitle llm config load failed: %{public}s',
         e instanceof Error ? e.message : String(e));
     }
     return cfg;
@@ -75,11 +75,11 @@ export class SubtitleLlmConfig {
       store.putSync(KEY_MODEL, next.model.trim());
       store.putSync(KEY_API_KEY, next.apiKey.trim());
     } catch (e) {
-      hilog.warn(0x0, 'QtubeSubtitles', 'subtitle llm config persist failed: %{public}s',
+      hilog.warn(0x0, 'Subtitles', 'subtitle llm config persist failed: %{public}s',
         e instanceof Error ? e.message : String(e));
     }
     store.flush().catch(() => {
-      hilog.warn(0x0, 'QtubeSubtitles', 'subtitle llm preferences flush failed');
+      hilog.warn(0x0, 'Subtitles', 'subtitle llm preferences flush failed');
     });
   }
 

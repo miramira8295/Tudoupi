@@ -3,9 +3,9 @@
 (() => {
   if (location.origin !== 'https://www.youtube.com' || parent === window ||
       !/^\/embed\/[A-Za-z0-9_-]{11}$/.test(location.pathname) ||
-      new URLSearchParams(location.search).get('origin') !== 'https://com.cex.qtube') return;
+      new URLSearchParams(location.search).get('origin') !== 'https://com.cex.tudoupi') return;
 
-  const app = 'https://com.cex.qtube';
+  const app = 'https://com.cex.tudoupi';
   const fetchMedia = window.fetch.bind(window);
   let enabled = false;
   let audioRequests = 0;
@@ -169,14 +169,14 @@
           seen.add(item.key);
           if (seen.size > 120) seen.delete(seen.values().next().value);
           transferred++;
-          parent.postMessage({ qtubeTestTrack: 'audio', bytes: data }, app, [data]);
+          parent.postMessage({ appTestTrack: 'audio', bytes: data }, app, [data]);
         }
       }
     }
   }
 
   function publishStats(reason) {
-    parent.postMessage({ qtubeAudioOnlyStats: { audioRequests, rejected, diagnostics, status, transferred, supplementalRequests, reason } }, app);
+    parent.postMessage({ appAudioOnlyStats: { audioRequests, rejected, diagnostics, status, transferred, supplementalRequests, reason } }, app);
   }
 
   async function sourceBody(input, options) {
@@ -214,7 +214,7 @@
   }
 
   addEventListener('message', event => {
-    if (event.origin === app && event.source === parent && event.data?.qtubeAudioOnly === true) {
+    if (event.origin === app && event.source === parent && event.data?.appAudioOnly === true) {
       enabled = true;
       const ms = Number(event.data.targetMs);
       targetMs = Number.isSafeInteger(ms) && ms > 0 ? ms : targetMs;

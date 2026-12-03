@@ -3,7 +3,7 @@ import { image } from '@kit.ImageKit';
 import { ProxyHttp } from '../network/ProxyHttp';
 import { hilog } from '../utils/AppHilog';
 
-const TAG = 'QtubeStoryboard';
+const TAG = 'Storyboard';
 const MAX_CACHE_PAGES = 6;
 const MAX_CACHE_THUMBS = 48;
 

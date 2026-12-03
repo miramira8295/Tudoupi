@@ -5,7 +5,7 @@
 import { url } from '@kit.ArkTS';
 
 export type AppProxyKind = 'none' | 'http' | 'socks5';
-export type AppProxyState = 'disabled' | 'applying' | 'ready' | 'blocked';
+export type AppProxyState = 'disabled' | 'applying' | 'ready' | 'blocked' | 'fallback';
 
 export class ProxyUnavailableError extends Error {
   constructor() {

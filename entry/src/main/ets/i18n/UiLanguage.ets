@@ -60,7 +60,7 @@ export async function setUiLanguage(context: common.UIAbilityContext, language: 
   if (revision !== generation) return;
   if (persist) {
     try {
-      const store = await preferences.getPreferences(context, { name: 'qtube-language' });
+      const store = await preferences.getPreferences(context, { name: 'app-language' });
       if (revision !== generation) return;
       await store.put('language', language);
       await store.flush();
@@ -75,14 +75,14 @@ export async function setUiLanguage(context: common.UIAbilityContext, language: 
   locale = nextLocale;
   choice = language;
   dictionary = next;
-  AppStorage.setOrCreate('qtubeUiLanguage', language);
-  AppStorage.setOrCreate('qtubeUiLocale', nextLocale);
+  AppStorage.setOrCreate('uiLanguage', language);
+  AppStorage.setOrCreate('uiLocale', nextLocale);
 }
 
 export async function initializeUiLanguage(context: common.UIAbilityContext): Promise<void> {
   let selected = 'system';
   try {
-    const store = await preferences.getPreferences(context, { name: 'qtube-language' });
+    const store = await preferences.getPreferences(context, { name: 'app-language' });
     const saved = await store.get('language', 'system');
     if (typeof saved === 'string' && UI_LANGUAGES.some(option => option.value === saved)) {
       selected = saved;

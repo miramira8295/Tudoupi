@@ -1,6 +1,0 @@
-libqtube_mpv.so is the HarmonyOS arm64 libmpv build distributed by YourPipe 0.7.2.
-Original file: libmpv_napi/src/main/cpp/mpv-sdk/lib/arm64-v8a/libmpv.so.2
-Source distribution: https://github.com/Ember5843/YourPipe/tree/9316fac18d0797bb4b9159fdfef3dd5fa42e4e28
-SHA-256: 6d2ebf1cf4e80df7b8afcaf47338e2efd5448a9a4aae254eb51bf856fcc7adee
-The adjacent COPYING file preserves the upstream distribution license.
-The bundled libmpv contains upstream mpv and FFmpeg components.

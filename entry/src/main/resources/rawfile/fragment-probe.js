@@ -1,22 +1,61 @@
 (() => {
-  const appOrigin = 'https://com.cex.qtube';
-  const rolling = globalThis.qtubeRolling === true;
-  const audioRelay = globalThis.qtubeAudioRelay === true;
+  const appOrigin = 'https://com.cex.tudoupi';
+  const rolling = globalThis.appRolling === true;
+  const audioRelay = globalThis.appAudioRelay === true;
   const clipPath = '/embed/aqz-KE-bpKQ';
-  const testPage = 'http://127.0.0.1:39334/qtube-mse-control.html';
+  const testPage = 'http://127.0.0.1:39334/app-mse-control.html';
   const isEmbed = path => rolling ? /^\/embed\/[A-Za-z0-9_-]{11}$/.test(path) : path === clipPath;
   const isClip = location.origin === 'https://www.youtube.com' && isEmbed(location.pathname) &&
     parent !== window && new URLSearchParams(location.search).get('origin') === appOrigin;
   const isPlayer = parent === window && (location.href === testPage ||
     (location.origin === appOrigin && location.pathname === '/watch-player'));
   const isWatchSource = parent === window && location.origin === 'https://www.youtube.com' &&
-    location.pathname === '/watch' && globalThis.qtubeWatchSource === true;
+    location.pathname === '/watch' && globalThis.appWatchSource === true;
   if (!isClip && !isPlayer && !isWatchSource) return;
 
+  // Startup diagnostics: attribute the tap-to-first-frame time to page load,
+  // player boot, pre-roll ads or first-segment delivery. Bounded, gated to the
+  // watch source, printed through ARKWEB-CONSOLE into hilog.
+  let diagT0 = 0;
+  let diagAppends = 0;
+  // APPDIAG 行同时进队列，由 app 侧 READ_PLAYER 轮询排水（window.__appDiagDrain），
+  // 经应用内 hilog 落入「记录日志」导出文件——只走 console.log 的话行只进系统
+  // hilog（ARKWEB-CONSOLE），应用内日志面板/导出看不到。
+  const diagSink = [];
+  const diagLog = msg => {
+    console.log('[APPDIAG] ' + msg);
+    diagSink.push(msg);
+    if (diagSink.length > 120) diagSink.shift();
+  };
+  window.__appDiagDrain = () => {
+    const out = diagSink.join('\n');
+    diagSink.length = 0;
+    return out;
+  };
+  // 页面播放器脚本（base.js）的下载耗时与字节数：冷缓存首次加载 20s 超时的
+  // 头号嫌疑，resource timing 能直接给出答案（transfer=0 即命中缓存）。
+  let diagBaseJsLogged = false;
+  const diagDumpBaseJs = () => {
+    if (diagBaseJsLogged || typeof performance === 'undefined' ||
+        typeof performance.getEntriesByType !== 'function') return;
+    const entries = performance.getEntriesByType('resource');
+    for (const entry of entries) {
+      if (/player_ias\.vflset\/.*base\.js/.test(entry.name)) {
+        diagBaseJsLogged = true;
+        diagLog('base.js dur=' + Math.round(entry.duration) + 'ms transfer=' +
+          Math.round(entry.transferSize) + 'B');
+        return;
+      }
+    }
+  };
+
   if (isWatchSource) {
-    // The desktop watch page replaces the blocked /embed/ source. Narrow the
-    // advertised formats to AVC video + AAC audio and expose the same control
-    // surface the embed player page used to provide.
+    // 去广告（v2）：贴片由 SABR 服务端插播——带广告的视频首个 /videoplayback
+    // 流只返回 ~104 字节协议 stub，随后播放器盲等整支贴片时长才请求正片。
+    // 实测（7/7）证明客户端剥 adSlots 拦不住服务端，只会让「可见可跳的贴片」
+    // 变成「不可跳的静默等待」。因此不再修改 ytInitialPlayerResponse，改为
+    // 保留贴片 UI，出现「跳过」按钮时自动点击（见下方 adSkipTimer）。MSE
+    // 捕获本来就会跳过 ad-showing 期间的分片，mpv 内容不受贴片影响。
     const params = new URLSearchParams(location.search);
     const isOtherVideoCodec = type => typeof type === 'string' &&
       (/^video\/webm(?:\s*;|\s*$)/i.test(type) ||
@@ -54,8 +93,189 @@
       }
       return play.apply(this, arguments);
     };
-    window.qtubeRequestedVideoStart = Number(params.get('qtubeStart')) || 0;
-    window.qtubeRequestedVideoHeight = Number(params.get('qtubeHeight')) || 0;
+    window.appRequestedVideoStart = Number(params.get('appStart')) || 0;
+    window.appRequestedVideoHeight = Number(params.get('appHeight')) || 0;
+    diagT0 = Date.now();
+    // 启动归因：page load、首个 googlevideo（SABR 流）/youtubei 请求的发出与
+    // 响应头时刻。只观察不改动请求；base.js 计时在 6s/15s/append#1 时采样。
+    // 关键判别：gv 首请求若 t≈10s 才发出 → 黑洞在 player JS/bootguard；
+    // 若 t≈2s 发出、响应晚 → 黑洞在 SABR 握手/网络。
+    addEventListener('load', () => diagLog('page load t=' + (Date.now() - diagT0) + 'ms'));
+    let diagGv = 0;
+    let diagYti = 0;
+    let diagXhr = 0;
+    const diagFetch = window.fetch;
+    if (typeof diagFetch === 'function') {
+      window.fetch = function() {
+        const url = typeof arguments[0] === 'string' ? arguments[0] : (arguments[0] && arguments[0].url) || '';
+        const isGv = /googlevideo\.com\//.test(url);
+        const isYti = /\/youtubei\/v1\//.test(url);
+        if (!diagT0 || (!isGv && !isYti)) return diagFetch.apply(this, arguments);
+        const gvSeq = isGv ? ++diagGv : 0;
+        const ytiSeq = isYti ? ++diagYti : 0;
+        if (gvSeq > 0 && gvSeq <= 3) {
+          diagLog('gv fetch#' + gvSeq + ' start t=' + (Date.now() - diagT0) + 'ms ' +
+            (url.indexOf('/videoplayback') >= 0 ? 'vp' : 'other'));
+        }
+        if (ytiSeq > 0 && ytiSeq <= 12) {
+          diagLog('yti fetch#' + ytiSeq + ' ' + ((url.match(/\/v1\/[a-z_]+/) || ['?'])[0]) +
+            ' start t=' + (Date.now() - diagT0) + 'ms');
+        }
+        return diagFetch.apply(this, arguments).then(res => {
+          if (gvSeq > 0 && gvSeq <= 3) {
+            diagLog('gv fetch#' + gvSeq + ' headers t=' + (Date.now() - diagT0) + 'ms status=' + res.status);
+          }
+          if (gvSeq > 0 && gvSeq <= 3 && res.body && typeof res.body.getReader === 'function') {
+            // SABR 流 body 首块到达时刻：区分「服务端不发数据（重试才能救）」
+            // 与「播放器拿到数据不 append（页面逻辑问题）」。只观察不改读取。
+            const diagBody = res.body;
+            const diagGetReader = diagBody.getReader.bind(diagBody);
+            let diagReaderSeen = false;
+            diagBody.getReader = function() {
+              const reader = diagGetReader();
+              if (diagReaderSeen) return reader;
+              diagReaderSeen = true;
+              const diagRead = reader.read.bind(reader);
+              let diagFirst = false;
+              let diagEnd = false;
+              reader.read = function() {
+                return diagRead().then(result => {
+                  if (!diagFirst) {
+                    diagFirst = true;
+                    diagLog('gv fetch#' + gvSeq + ' body first t=' + (Date.now() - diagT0) +
+                      'ms bytes=' + (result.value ? result.value.byteLength : 0) +
+                      ' done=' + (result.done ? 1 : 0));
+                  } else if (result.done && !diagEnd) {
+                    diagEnd = true;
+                    diagLog('gv fetch#' + gvSeq + ' body end t=' + (Date.now() - diagT0) + 'ms');
+                  }
+                  return result;
+                }, err => {
+                  if (!diagFirst) {
+                    diagFirst = true;
+                    diagLog('gv fetch#' + gvSeq + ' read fail t=' + (Date.now() - diagT0) + 'ms');
+                  }
+                  throw err;
+                });
+              };
+              return reader;
+            };
+          }
+          if (ytiSeq > 0 && ytiSeq <= 12) {
+            diagLog('yti fetch#' + ytiSeq + ' headers t=' + (Date.now() - diagT0) + 'ms status=' + res.status);
+          }
+          return res;
+        }, err => {
+          if ((gvSeq > 0 && gvSeq <= 3) || (ytiSeq > 0 && ytiSeq <= 12)) {
+            diagLog('fetch fail t=' + (Date.now() - diagT0) + 'ms');
+          }
+          throw err;
+        });
+      };
+    }
+    const diagXhrOpen = XMLHttpRequest.prototype.open;
+    const diagXhrSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function() {
+      this.__appDiagUrl = typeof arguments[1] === 'string' ? arguments[1] : '';
+      return diagXhrOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function() {
+      const url = this.__appDiagUrl;
+      if (diagT0 && url && diagXhr < 6 && /googlevideo\.com\/|\/youtubei\/v1\//.test(url)) {
+        diagXhr++;
+        diagLog('xhr ' + (url.indexOf('googlevideo') >= 0 ? 'gv' : 'yti') +
+          ' start t=' + (Date.now() - diagT0) + 'ms');
+      }
+      return diagXhrSend.apply(this, arguments);
+    };
+    setTimeout(diagDumpBaseJs, 6000);
+    setTimeout(diagDumpBaseJs, 15000);
+    const diagSeen = { ad: -1, state: -9, ipr: false, player: false };
+    const diagTimer = setInterval(() => {
+      if (!diagSeen.ipr && globalThis.ytInitialPlayerResponse?.videoDetails) {
+        diagSeen.ipr = true;
+        const ipr = globalThis.ytInitialPlayerResponse;
+        diagLog('ipr ready t=' + (Date.now() - diagT0) + 'ms status=' +
+          (ipr?.playabilityStatus?.status ?? '?') + ' adPlacements=' +
+          ((ipr?.adPlacements || []).length) + ' adSlots=' +
+          ((ipr?.adSlots || []).length) + ' playerAds=' + ((ipr?.playerAds || []).length));
+      }
+      const player = playerOf();
+      if (!diagSeen.player && player) {
+        diagSeen.player = true;
+        diagLog('movie_player node t=' + (Date.now() - diagT0) + 'ms');
+      }
+      const ad = adShowing() ? 1 : 0;
+      const state = player && typeof player.getPlayerState === 'function' ? player.getPlayerState() : -9;
+      if (ad !== diagSeen.ad || state !== diagSeen.state) {
+        diagSeen.ad = ad;
+        diagSeen.state = state;
+        diagLog('ad=' + ad + ' state=' + state + ' t=' + (Date.now() - diagT0) + 'ms');
+      }
+      if (Date.now() - diagT0 > 60000 || (diagAppends >= 32 && state !== 3 && state !== 5)) {
+        clearInterval(diagTimer);
+      }
+    }, 200);
+    for (const type of ['loadeddata', 'playing', 'waiting', 'pause']) {
+      addEventListener(type, event => {
+        if (event.target instanceof HTMLVideoElement && event.target.closest('#movie_player') &&
+            diagT0 && Date.now() - diagT0 < 60000) {
+          diagLog('video ' + type + ' t=' + (Date.now() - diagT0) + 'ms ad=' +
+            (adShowing() ? 1 : 0));
+        }
+      }, true);
+    }
+    // 自动跳贴片（v2）+ 贴片遥测：仅在真实贴片显示（ad-showing）期间寻找
+    // 「跳过」按钮并点击。v1.0.7 教训：播放器里有常驻隐藏跳过按钮元素，
+    // 无广告时 querySelector 也会命中且 getClientRects 非零，导致每轮 ~1s
+    // 误点。因此 querySelectorAll 全匹配 + adShowing 门控 + checkVisibility
+    // 真可见（Chromium 105+）+ 非 disabled，点击记录 className。
+    // 同时维护 window.__appAdInfo = '<贴片已持续ms>,<是否见过跳过按钮>,<贴片总长ms>'，
+    // 无贴片时为空串；经 READ_PLAYER 信封带给 app 侧。不可跳贴片（>7s 且
+    // 从无跳过按钮）由 app 提前静默重载，不再死等 21s 超时；贴片总长取自
+    // #movie_player video 的 duration（CSAI 时为贴片自身长度；SSAI/直播拼流
+    // 时为拼接流长度或非有限值，app 侧按"不可信"回退原判定）。
+    let adSkipClicks = 0;
+    let adShowSince = 0;
+    let adSkipSeen = 0;
+    const adSkipTimer = setInterval(() => {
+      const showing = adShowing();
+      if (showing) {
+        if (!adShowSince) adShowSince = Date.now();
+      } else {
+        adShowSince = 0;
+      }
+      let adDurMs = '';
+      if (showing) {
+        const adVideo = document.querySelector('#movie_player video');
+        if (adVideo && Number.isFinite(adVideo.duration) && adVideo.duration > 0) {
+          adDurMs = String(Math.round(adVideo.duration * 1000));
+        }
+      }
+      window.__appAdInfo = showing ?
+        String(Date.now() - adShowSince) + ',' + adSkipSeen + ',' + adDurMs : '';
+      if (!diagT0 || Date.now() - diagT0 > 60000) {
+        clearInterval(adSkipTimer);
+        return;
+      }
+      if (!showing) return;
+      const buttons = document.querySelectorAll('.ytp-ad-skip-button-modern,' +
+        '.ytp-ad-skip-button,.ytp-ad-skip-button-container button');
+      for (const btn of buttons) {
+        if (btn.disabled) continue;
+        const visible = typeof btn.checkVisibility === 'function' ?
+          btn.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) :
+          btn.getClientRects().length > 0;
+        if (!visible) continue;
+        adSkipSeen = 1;
+        if (adSkipClicks >= 3) break;
+        btn.click();
+        adSkipClicks++;
+        diagLog('ad skip clicked #' + adSkipClicks + ' <' + String(btn.className) +
+          '> t=' + (Date.now() - diagT0) + 'ms');
+        break;
+      }
+    }, 250);
     const playerOf = () => document.getElementById('movie_player');
     const adShowing = () => playerOf()?.classList.contains('ad-showing') === true;
     const seekSource = seconds => {
@@ -65,7 +285,7 @@
       }
     };
     let refillTimer;
-    window.qtubeRequestMore = (seconds, refill = false) => {
+    window.appRequestMore = (seconds, refill = false) => {
       const player = playerOf();
       if (!player || typeof player.seekTo !== 'function' || !Number.isFinite(seconds)) return;
       seekSource(seconds);
@@ -80,21 +300,21 @@
         }, 1800);
       }
     };
-    window.qtubeSeekSourceForQuality = seconds => seekSource(seconds);
-    window.qtubeIdleSource = () => {
+    window.appSeekSourceForQuality = seconds => seekSource(seconds);
+    window.appIdleSource = () => {
       const player = playerOf();
       if (player) {
         try { player.pauseVideo(); } catch (_) {}
       }
     };
-    window.qtubeCommitBackground = () => {
-      window.qtubeIdleSource();
+    window.appCommitBackground = () => {
+      window.appIdleSource();
       return true;
     };
     const qualityTokens = ['highres', 'hd2160', 'hd1440', 'hd1080', 'hd720',
       'large', 'medium', 'small', 'tiny'];
     const qualityHeights = [4320, 2160, 1440, 1080, 720, 480, 360, 240, 144];
-    const preferredQuality = params.get('qtubeQuality') || globalThis.qtubePreferredQuality || '';
+    const preferredQuality = params.get('appQuality') || globalThis.appPreferredQuality || '';
     let selectedQuality = '';
     let qualities = [];
     const selectQuality = () => {
@@ -116,8 +336,8 @@
           selectedQuality = selected;
           const appliedHeight = qualityHeights[qualityTokens.indexOf(selected)];
           // 目标档位不可用时会回退到最近的较低档；同步采集高度，避免滚动采集一直等待而卡死。
-          if (window.qtubeRequestedVideoHeight > 0 && window.qtubeRequestedVideoHeight !== appliedHeight) {
-            window.qtubeRequestedVideoHeight = appliedHeight;
+          if (window.appRequestedVideoHeight > 0 && window.appRequestedVideoHeight !== appliedHeight) {
+            window.appRequestedVideoHeight = appliedHeight;
           }
         } catch (_) {}
       }
@@ -252,15 +472,22 @@
       };
     }
     sourceBuffer.appendBuffer = function(data) {
-      append.call(this, data);
       const part = kinds.get(this);
+      if (isWatchSource && diagT0 && diagAppends < 36) {
+        diagAppends++;
+        diagLog('append#' + diagAppends + ' t=' + (Date.now() - diagT0) + 'ms kind=' +
+          (part || '?') + ' bytes=' + data.byteLength + ' ad=' +
+          (document.getElementById('movie_player')?.classList.contains('ad-showing') ? 1 : 0));
+        if (diagAppends === 1) diagDumpBaseJs();
+      }
+      append.call(this, data);
       if ((isClip || isWatchSource) && rolling &&
           document.getElementById('movie_player')?.classList.contains('ad-showing')) return;
       if (!part || (audioRelay && part !== 'audio') || stopped || data.byteLength === 0 || data.byteLength > limit) return;
       const view = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) :
         new Uint8Array(data);
       const bytes = view.slice().buffer;
-      if (isClip) parent.postMessage({ qtubeTestTrack: part, bytes }, appOrigin, [bytes]);
+      if (isClip) parent.postMessage({ appTestTrack: part, bytes }, appOrigin, [bytes]);
       else accept(part, bytes);
     };
   }
@@ -269,7 +496,7 @@
     installCapture();
     addEventListener('encrypted', () => {
       stopCapture();
-      if (isClip) parent.postMessage({ qtubeEncryptedProbe: true }, appOrigin);
+      if (isClip) parent.postMessage({ appEncryptedProbe: true }, appOrigin);
     }, true);
   }
   if (!isPlayer && !isWatchSource) return;
@@ -278,8 +505,8 @@
       const frame = document.querySelector('#player');
       if (event.origin !== 'https://www.youtube.com' || !frame || event.source !== frame.contentWindow ||
           !isEmbed(new URL(frame.src).pathname)) return;
-      if (event.data?.qtubeEncryptedProbe) stopCapture();
-      if (event.data?.qtubeTestTrack) accept(event.data.qtubeTestTrack, event.data.bytes);
+      if (event.data?.appEncryptedProbe) stopCapture();
+      if (event.data?.appTestTrack) accept(event.data.appTestTrack, event.data.bytes);
     });
   }
 
@@ -431,7 +658,7 @@
     return { stream, init, trak, trex, parts: ordered, clock, header, scale, bytes };
   }
 
-  window.qtubeFragmentProbe = {
+  window.appFragmentProbe = {
     state() { return { audioBytes: sizes.audio, videoBytes: sizes.video, stopped, error: this.error || '' }; },
     prepare() {
       if (this.output) return this.output.length;
@@ -478,6 +705,7 @@
   let audioEnd = 0;
   let lastDemand = 0;
   let lastDemandAt = 0;
+  let peakDuration = 0;
   let initial = true;
   let packet;
   let done = false;
@@ -485,12 +713,13 @@
   let audioSegments = 0;
   let qualitySeekAt = 0;
   let qualityWait = "";
+  let qualityMismatchAt = 0;
 
   if (audioRelay) {
     addEventListener('message', event => {
       const frame = document.querySelector('#player');
       if (frame && event.source === frame.contentWindow && event.origin === 'https://www.youtube.com' &&
-          event.data?.qtubeAudioOnlyStats) audioStats = event.data.qtubeAudioOnlyStats;
+          event.data?.appAudioOnlyStats) audioStats = event.data.appAudioOnlyStats;
     });
   }
 
@@ -538,7 +767,8 @@
       return;
     }
     if (!sizes.video) return;
-    if (!initial && duration > 0 && videoEnd >= duration - 0.65 && audioEnd >= duration - 0.65) {
+    if (Number.isFinite(duration) && duration > peakDuration) peakDuration = duration;
+    if (!initial && peakDuration > 0 && videoEnd >= peakDuration - 0.65 && audioEnd >= peakDuration - 0.65) {
       // IFrame duration may be rounded upward relative to both encoded tracks.
       packet = { finish:true, init:false, seconds:0, end:true, bytes:new Uint8Array(0) };
       return;
@@ -547,7 +777,12 @@
     const audio = readTrack(concat(tracks.audio), 2, 'audio');
     // The embed can append a low-resolution startup representation before the
     // quality request takes effect. Publish only the requested representation.
-    const requestedHeight = window.qtubeRequestedVideoHeight;
+    // A mismatch persisting >8s means the page cannot apply the requested
+    // quality (live ABR ignores setPlaybackQualityRange etc.): accept the
+    // captured quality and keep publishing — low-res mpv beats no mpv. The
+    // page-side selectQuality() only resyncs to the applied (captured) height,
+    // so this settles instead of flapping.
+    const requestedHeight = window.appRequestedVideoHeight;
     if (requestedHeight > 0) {
       const header = view(video.header);
       const width = header.getUint32(header.byteLength - 8) / 65536;
@@ -558,6 +793,18 @@
       const quality = [4320, 2160, 1440, 1080, 720, 480, 360, 240, 144]
         .find(level => nominalHeight >= level * 0.96);
       if (quality !== requestedHeight) {
+        if (!qualityMismatchAt) {
+          qualityMismatchAt = Date.now();
+        } else if (Date.now() - qualityMismatchAt > 8000) {
+          qualityMismatchAt = 0;
+          window.appRequestedVideoHeight = quality || 0;
+          diagLog('rolling quality gate accepted capture=' + (quality || 0) +
+              ' requested=' + requestedHeight);
+        }
+      } else {
+        qualityMismatchAt = 0;
+      }
+      if (quality !== window.appRequestedVideoHeight) {
         qualityWait = 'capture=' + (quality || 0);
         return;
       }
@@ -566,12 +813,12 @@
     audio.chunkCount = tracks.audio.length;
     if (initial) {
       if (!video.parts.length || !audio.parts.length) return;
-      const target = window.qtubeRequestedVideoStart;
+      const target = window.appRequestedVideoStart;
       if (requestedHeight > 0 && target >= 0 &&
           (video.parts[0].at > target + 0.35 || audio.parts[0].at > target + 0.35)) {
         if (Date.now() - qualitySeekAt >= 6000) {
           qualitySeekAt = Date.now();
-          window.qtubeSeekSourceForQuality?.(Math.max(0, target - 12));
+          window.appSeekSourceForQuality?.(Math.max(0, target - 12));
         }
         qualityWait = 'capture begins at ' + Math.round(video.parts[0].at) + '/' + Math.round(audio.parts[0].at);
         return;
@@ -580,7 +827,6 @@
       videoEnd = video.parts[0].at;
       audioEnd = audio.parts[0].at;
       const mvhd = one(video.init, 'mvhd').slice();
-      if (window.qtubeFileDownload && (videoEnd > 0.3 || audioEnd > 0.3)) return;
       setDuration(mvhd, 24, 32, 0);
       view(mvhd).setUint32(mvhd.length - 4, 3);
       for (const track of [video, audio]) {
@@ -621,13 +867,13 @@
       view(one(children(part.moof), 'mfhd')).setUint32(12, moofSequence++);
       bytes.push(part.moof, part.mdat);
     }
-    const finished = Number.isFinite(duration) && duration > 0 && cut >= duration - 0.3;
+    const finished = Number.isFinite(peakDuration) && peakDuration > 0 && cut >= peakDuration - 0.3;
     packet = {init:false, seconds:cut - videoEnd, end:finished, bytes:concat(bytes),
       cut, audioCursor, video, audio, videoGap:videoGroup[0].at - videoEnd,
       audioGap:audioGroup.length ? audioGroup[0].at - audioEnd : 0 };
   }
 
-  window.qtubeRollingProbe = {
+  window.appRollingProbe = {
     restart(seconds) {
       if (stopped) return;
       // Keep the initialization boxes and the data collected around the resumed playhead.
@@ -646,6 +892,7 @@
       packet = undefined;
       lastDemand = 0;
       lastDemandAt = 0;
+      peakDuration = 0;
     },
     state() { return { videoEnd, audioEnd, lastDemand, sequence, done, audioStats, audioSegments, qualityWait, error: this.error || '' }; },
     next(duration) {
@@ -682,16 +929,17 @@
       const backgroundAudio = audioRelay && document.hidden;
       const lead = audioRelay && !backgroundAudio ? 13 : 46;
       const bufferedEnd = backgroundAudio ? Math.max(videoEnd, audioEnd) : videoEnd;
-      if (stopped || done || bufferedEnd - nativeTime > lead || !duration || bufferedEnd >= duration - 0.12) return;
+      const limit = peakDuration || duration;
+      if (stopped || done || bufferedEnd - nativeTime > lead || !limit || bufferedEnd >= limit - 0.12) return;
       if (Date.now() - lastDemandAt < (lastDemand === bufferedEnd ? 6900 : 2500)) return;
       lastDemand = bufferedEnd;
       lastDemandAt = Date.now();
-      const target = Math.min(duration - 0.12, bufferedEnd + 0.16);
+      const target = Math.min(limit - 0.12, bufferedEnd + 0.16);
       if (backgroundAudio) {
         document.querySelector('#player')?.contentWindow?.postMessage(
-          { qtubeAudioOnly:true, targetMs:Math.round(target * 1000), nearEnd:duration - bufferedEnd < 25 }, 'https://www.youtube.com');
+          { appAudioOnly:true, targetMs:Math.round(target * 1000), nearEnd:limit - bufferedEnd < 25 }, 'https://www.youtube.com');
       }
-      window.qtubeRequestMore?.(target, !audioRelay && bufferedEnd - nativeTime <= 14);
+      window.appRequestMore?.(target, !audioRelay && bufferedEnd - nativeTime <= 14);
     }
   };
 

@@ -1,4 +1,5 @@
 import { HomeCard } from '../feed/HomeSnapshot';
+import { SUB_API, SUB_PRESS, SUB_STATE } from '../feed/SubscribeScript';
 
 export interface WebComment {
   id: string;
@@ -57,6 +58,7 @@ const WATCH_DOM = `
   };
   const signedIn = window.ytcfg?.get?.('LOGGED_IN') === true;
   COMMENT_TOOLS
+  SUB_TOOLS
   ACTION
 })();
 `;
@@ -93,10 +95,10 @@ const COMMENT_TOOLS = `
   };
 `;
 
-function watchScript(id: string, action: string): string {
+function watchScript(id: string, action: string, subTools: string = ''): string {
   const encoded = JSON.stringify(id);
   return WATCH_DOM.replace('VIDEO_ID', () => encoded).replace('COMMENT_TOOLS', () => COMMENT_TOOLS)
-    .replace('ACTION', () => action);
+    .replace('SUB_TOOLS', () => subTools).replace('ACTION', () => action);
 }
 
 export function readWatchDetails(id: string): string {
@@ -151,12 +153,17 @@ export function readWatchDetails(id: string): string {
       channelAvatar: ownerImage,
       channelPath: ownerPath,
       description: label(document.querySelector('ytd-watch-metadata #description-inline-expander #expanded '
-        + 'yt-attributed-string, ytd-watch-metadata #description-inline-expander #description'), 6000),
+        + 'yt-attributed-string, ytd-watch-metadata #description-inline-expander #description, '
+        + 'ytd-watch-metadata #description-inline-expander #snippet yt-attributed-string'), 6000)
+        || (window.ytInitialPlayerResponse?.videoDetails?.shortDescription || '').slice(0, 6000),
       subscribed: Boolean(subscribed),
       disliked: dislike?.getAttribute('aria-pressed') === 'true',
       liveChat: Boolean(document.querySelector('ytd-live-chat-frame:not([hidden])')),
       channel: label(document.querySelector('ytd-watch-metadata ytd-video-owner-renderer #channel-name')),
-      views: label(document.querySelector('ytd-watch-metadata ytd-watch-info-text')),
+      views: label(document.querySelector('ytd-watch-metadata ytd-watch-info-text'))
+        || label(document.querySelector('ytd-watch-info-text'))
+        || (window.ytInitialPlayerResponse?.videoDetails?.viewCount
+          ? Number(window.ytInitialPlayerResponse.videoDetails.viewCount).toLocaleString() : ''),
       likes: count(label(like)) || count(like?.getAttribute('aria-label')),
       liked: like?.getAttribute('aria-pressed') === 'true',
       commentCount: count(commentCount) ? commentCount : '',
@@ -278,6 +285,30 @@ export function toggleWatchAction(id: string, action: string): string {
     target.click();
     return 'sent';
   `);
+}
+
+/** 观看页订阅双向切换：先 DOM 按压（含完整指针事件序列），失败后降级 Innertube API，与频道页同一套方案。 */
+export function toggleWatchSubscribe(id: string, subscribe: boolean): string {
+  return watchScript(id, `
+    if (!signedIn) return 'sign-in';
+    const wantSub = ${String(subscribe)};
+    const statusKey = '__tdSubStatus';
+    if (window[statusKey] === 'ok') { window[statusKey] = ''; window.__tdDomStale = 1; return 'api-ok'; }
+    if (window[statusKey] === 'pending') return 'api-pending';
+    window.__tdSubTries = (window.__tdSubTries || 0) + 1;
+    if (String(window[statusKey] || '').indexOf('error') === 0 && window.__tdSubTries >= 5) return 'api-error:dead';
+    if (window.__tdSubTries <= 2 && !window.__tdDomStale) {
+      const current = Boolean(subscribed) || isSubscribed() === true;
+      if (current === wantSub) return wantSub ? 'already-subscribed' : 'not-subscribed';
+      const host = document.querySelector('ytd-watch-metadata ytd-subscribe-button-renderer, '
+        + 'ytd-watch-metadata yt-subscribe-button-view-model, ytd-watch-metadata .ytSubscribeButtonViewModelHost')
+        || subHost();
+      if (!host) return 'no-button';
+      press(host.querySelector('button') || host);
+      return 'clicked';
+    }
+    return tdApi(wantSub ? 'subscribe' : 'unsubscribe', statusKey);
+  `, SUB_PRESS + SUB_STATE + SUB_API);
 }
 
 export function decodeWatchDetails(result: string): WatchDetails | undefined {

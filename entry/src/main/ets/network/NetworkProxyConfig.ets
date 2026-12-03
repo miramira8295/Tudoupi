@@ -13,7 +13,7 @@ import {
 import { socks5Bridge } from './Socks5Bridge';
 
 const LOG_DOMAIN = 0xFF00;
-const LOG_TAG = 'QtubeProxy';
+const LOG_TAG = 'AppProxy';
 
 class ProxyConfigLogger {
   info(message: string): void {
@@ -37,6 +37,7 @@ const KEY_HOST = 'cfg_proxy_host';
 const KEY_PORT = 'cfg_proxy_port';
 const KEY_USER = 'cfg_proxy_username';
 const KEY_PASS = 'cfg_proxy_password';
+const KEY_FALLBACK = 'cfg_proxy_fallback_direct';
 
 /**
  * 代理连接状态（设置页常驻显示）。用 @Observed 挂在 AppStorage 上，
@@ -62,6 +63,8 @@ export class NetworkProxyStatus {
   lastTestOk: boolean = false;
   lastTestAtMs: number = 0;
   lastTestMessage: string = '';
+  /** 代理不可用且用户开启了自动直连：当前流量已回退直连。 */
+  fallbackActive: boolean = false;
 }
 
 export class NetworkProxyConfig {
@@ -69,6 +72,8 @@ export class NetworkProxyConfig {
   private static revision: number = 0;
   private static state: AppProxyState = 'disabled';
   private static store?: preferences.Preferences;
+  /** 代理不可用且用户开启自动直连后置位：所有出站流量改走直连。 */
+  private static directFallbackActive: boolean = false;
 
   /** 在 EntryAbility 启动时调用，初始化同步偏好存储。 */
   static init(context: common.UIAbilityContext): void {
@@ -76,7 +81,7 @@ export class NetworkProxyConfig {
       return;
     }
     try {
-      NetworkProxyConfig.store = preferences.getPreferencesSync(context, { name: 'qtube-network' });
+      NetworkProxyConfig.store = preferences.getPreferencesSync(context, { name: 'app-network' });
     } catch (e) {
       logger.warn(`network proxy preferences unavailable: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -120,6 +125,7 @@ export class NetworkProxyConfig {
     copy.port = this.port;
     copy.username = this.username;
     copy.password = this.password;
+    copy.fallbackDirect = this.fallbackDirect;
     return copy;
   }
   enabled: boolean = false;
@@ -128,6 +134,8 @@ export class NetworkProxyConfig {
   port: number = 7890;
   username: string = '';
   password: string = '';
+  /** 代理不可用时自动回退直连（默认关闭：代理失败保持阻断，绝不静默直连）。 */
+  fallbackDirect: boolean = false;
 
   static load(): NetworkProxyConfig {
     const cfg = new NetworkProxyConfig();
@@ -139,6 +147,7 @@ export class NetworkProxyConfig {
     cfg.port = Number.isFinite(portRaw) && portRaw > 0 && portRaw <= 65535 ? portRaw : 7890;
     cfg.username = NetworkProxyConfig.getString(KEY_USER, '');
     cfg.password = NetworkProxyConfig.getString(KEY_PASS, '');
+    cfg.fallbackDirect = NetworkProxyConfig.getString(KEY_FALLBACK, 'false') === 'true';
     return cfg;
   }
 
@@ -149,6 +158,7 @@ export class NetworkProxyConfig {
     NetworkProxyConfig.setString(KEY_PORT, `${Math.max(1, Math.min(65535, Math.round(cfg.port || 7890)))}`);
     NetworkProxyConfig.setString(KEY_USER, cfg.username || '');
     NetworkProxyConfig.setString(KEY_PASS, cfg.password || '');
+    NetworkProxyConfig.setString(KEY_FALLBACK, cfg.fallbackDirect ? 'true' : 'false');
   }
 
   static resetToDefault(): NetworkProxyConfig {
@@ -173,6 +183,7 @@ export class NetworkProxyConfig {
     status.bridgePort = socks5Bridge.getPort();
     status.bridgeRunning = socks5Bridge.isRunning();
     status.bridgeFuseBlown = socks5Bridge.isFuseBlown();
+    status.fallbackActive = NetworkProxyConfig.directFallbackActive;
     return status;
   }
 
@@ -345,9 +356,15 @@ export class NetworkProxyConfig {
       tail = NetworkProxyConfig.applyPromise;
       await tail;
     } while (tail !== NetworkProxyConfig.applyPromise);
-    if (NetworkProxyConfig.requestedCfg?.enabled && NetworkProxyConfig.state !== 'ready') {
+    if (NetworkProxyConfig.requestedCfg?.enabled && !NetworkProxyConfig.directFallbackActive &&
+      NetworkProxyConfig.state !== 'ready') {
       throw new ProxyUnavailableError();
     }
+  }
+
+  /** 代理不可用后是否已按用户开关回退为直连。 */
+  static isDirectFallbackActive(): boolean {
+    return NetworkProxyConfig.directFallbackActive;
   }
 
   /**
@@ -377,9 +394,18 @@ export class NetworkProxyConfig {
     const revision = ++NetworkProxyConfig.revision;
     NetworkProxyConfig.requestedCfg = snapshot;
     NetworkProxyConfig.state = 'applying';
+    NetworkProxyConfig.directFallbackActive = false;
     HttpProxyOptions.setProvider((): AppHttpProxySnapshot => {
       const current = NetworkProxyConfig.requestedCfg!;
       const result = current.toSnapshot();
+      if (NetworkProxyConfig.directFallbackActive && current.enabled) {
+        // 自动直连回退生效：HTTP 请求快照按“无代理”出站。
+        result.kind = 'none';
+        result.host = '';
+        result.port = 0;
+        result.username = '';
+        result.password = '';
+      }
       result.state = NetworkProxyConfig.state;
       result.revision = NetworkProxyConfig.revision;
       return result;
@@ -424,6 +450,12 @@ export class NetworkProxyConfig {
   }
 
   private static onBridgeFuseBlown(reason: string): void {
+    const cfg = NetworkProxyConfig.lastAppliedCfg;
+    if (cfg?.enabled && cfg.fallbackDirect) {
+      logger.warn(`socks5 bridge fuse blown, auto fallback to direct: ${reason}`);
+      NetworkProxyConfig.fallBackToDirect(reason);
+      return;
+    }
     NetworkProxyConfig.state = 'blocked';
     logger.error(`socks5 bridge fuse blown, proxy unavailable until settings are re-applied: ${reason}`);
     const status = NetworkProxyConfig.publishStatus();
@@ -431,6 +463,29 @@ export class NetworkProxyConfig {
     status.lastApplyError = reason;
     status.lastApplyAtMs = Date.now();
     NetworkProxyConfig.showToast('代理通道不可用，请到网络设置重新应用');
+  }
+
+  /**
+   * 代理不可用且用户开启“自动直连”时的回退动作：停桥、移除 WebView
+   * override、清 app 级代理，全部流量改走直连，并提示用户已回退。
+   */
+  private static fallBackToDirect(reason: string): void {
+    NetworkProxyConfig.directFallbackActive = true;
+    socks5Bridge.stop();
+    NetworkProxyConfig.removeWebViewProxy().catch((e: Error) =>
+      logger.warn(`remove webview proxy on fallback failed: ${e.message}`));
+    try {
+      NetworkProxyConfig.clearAppProxy();
+    } catch (e) {
+      logger.warn(`clear app proxy on fallback failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    NetworkProxyConfig.state = 'fallback';
+    const status = NetworkProxyConfig.publishStatus();
+    status.lastApplyOk = false;
+    status.lastApplyError = reason;
+    status.lastApplyAtMs = Date.now();
+    logger.warn(`proxy unavailable, traffic falls back to direct: ${reason}`);
+    NetworkProxyConfig.showToast('代理不可用，已自动切换为直连');
   }
 
   private static showToast(message: string): void {
@@ -459,12 +514,18 @@ export class NetworkProxyConfig {
       status.lastApplyAtMs = Date.now();
     } catch (e) {
       if (revision !== NetworkProxyConfig.revision) return;
+      const reason = (e as Error).message;
+      if (cfg.enabled && cfg.fallbackDirect) {
+        // 用户开启“代理不可用时自动直连”：应用失败直接回退直连，不再阻断请求。
+        NetworkProxyConfig.fallBackToDirect(reason);
+        return;
+      }
       NetworkProxyConfig.state = 'blocked';
       const status = NetworkProxyConfig.publishStatus();
       status.lastApplyOk = false;
       status.lastApplyError = 'Proxy configuration unavailable';
       status.lastApplyAtMs = Date.now();
-      logger.error(`proxy apply failed revision=${revision}: ${(e as Error).message}`);
+      logger.error(`proxy apply failed revision=${revision}: ${reason}`);
       if (cfg.enabled) {
         try {
           const port = await socks5Bridge.blockRequests();

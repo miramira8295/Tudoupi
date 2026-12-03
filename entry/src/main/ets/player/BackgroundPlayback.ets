@@ -144,7 +144,7 @@ export class BackgroundPlayback {
         this.refreshQueued = false;
       }
     }).catch((error: BusinessError) => {
-      hilog.warn(0x0, 'QtubeRelay', 'Background playback retry failed code=%{public}d', error.code);
+      hilog.warn(0x0, 'PlayerRelay', 'Background playback retry failed code=%{public}d', error.code);
     });
   }
 
@@ -180,7 +180,7 @@ export class BackgroundPlayback {
     }
     await this.session.setAVMetadata(metadata).catch((error: BusinessError) => Promise.reject(error));
     if (this.artwork) {
-      hilog.info(0x0, 'QtubeRelay', 'AVSession creator artwork published pixelMap=%{public}d',
+      hilog.info(0x0, 'PlayerRelay', 'AVSession creator artwork published pixelMap=%{public}d',
         typeof this.artwork === 'string' ? 0 : 1);
     }
   }
@@ -242,10 +242,10 @@ export class BackgroundPlayback {
       await creation;
     }
     await this.publishMetadata().catch((error: BusinessError) => {
-      hilog.warn(0x0, 'QtubeRelay', 'Media metadata update failed code=%{public}d', error.code);
+      hilog.warn(0x0, 'PlayerRelay', 'Media metadata update failed code=%{public}d', error.code);
     });
     await this.publishPlaybackState(true).catch((error: BusinessError) => {
-      hilog.warn(0x0, 'QtubeRelay', 'Media playback state update failed code=%{public}d', error.code);
+      hilog.warn(0x0, 'PlayerRelay', 'Media playback state update failed code=%{public}d', error.code);
     });
     if (!this.playing || this.taskId !== undefined) {
       return;
@@ -260,6 +260,6 @@ export class BackgroundPlayback {
       .catch((error: BusinessError) => Promise.reject(error));
     const taskId = task.continuousTaskId;
     this.taskId = taskId;
-    hilog.info(0x0, 'QtubeRelay', 'Background audio task registered id=%{public}d', taskId ?? -1);
+    hilog.info(0x0, 'PlayerRelay', 'Background audio task registered id=%{public}d', taskId ?? -1);
   }
 }

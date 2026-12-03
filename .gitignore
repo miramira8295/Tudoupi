@@ -15,7 +15,6 @@ local.properties
 *.p12
 *.pem
 *.pfx
-/entry/src/main/cpp/third_party/mpv/libqtube_mpv.so
 
 .cache/
 
@@ -25,3 +24,14 @@ local.properties
 live_hilog*.txt
 scr*.jpeg
 scr*_analysis.json
+
+# WSL 构建的 vendored SDK 二进制（不入库；构建时从 WSL 拷入，见 libmpv_napi/AGENTS.md §4）
+libmpv_napi/src/main/cpp/mpv-sdk/
+libmpv_napi/src/main/cpp/ffmpeg-sdk/
+
+# 本地临时物与个人资料
+.deveco-tmp/
+probe_check*.jpeg
+probe_check*_result.json
+效果图/
+日志/
