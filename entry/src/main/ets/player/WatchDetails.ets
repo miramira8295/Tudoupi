@@ -251,28 +251,144 @@ export function watchCommentAction(id: string, commentIdValue: string, action: s
   `);
 }
 
+/**
+ * 评论区代发回复（kick 脚本，结果写入 window.watchReplyResult）。
+ * runJavaScriptExt 不等待脚本返回的 Promise，因此脚本立即返回 'kicked'，
+ * 结果通过 window 变量中转由 ArkTS 侧轮询读取。
+ * 文本注入优先用合成 paste 事件（隐藏 WebView 无焦点时 execCommand 不可靠），
+ * 失败再回退 execCommand / textContent；编辑器定位在目标评论所在 thread 内，
+ * 避免误取评论区其他已打开的编辑框。
+ */
 export function postWatchReply(id: string, commentIdValue: string, message: string): string {
   return watchScript(id, `
-    if (!signedIn) return 'sign-in';
-    const row = [...document.querySelectorAll('ytd-comments#comments ytd-comment-view-model, '
-      + 'ytd-comments#comments ytd-comment-renderer')].find(item => commentId(item) === ${JSON.stringify(commentIdValue)});
-    if (!row) return 'unavailable';
-    const edit = () => row.querySelector('#reply-dialog [contenteditable="true"], ytd-commentbox [contenteditable="true"]');
-    if (!edit()) row.querySelector('#reply-button-end button, #reply-button button')?.click();
-    return new Promise(resolve => setTimeout(() => {
-      const input = edit();
-      if (!input) return resolve('unavailable');
-      input.focus();
-      const selection = getSelection();
-      selection?.selectAllChildren(input);
-      if (!document.execCommand('insertText', false, ${JSON.stringify(message)})) return resolve('unavailable');
-      setTimeout(() => {
-        const button = row.querySelector('ytd-commentbox #submit-button button, #reply-dialog #submit-button button');
-        if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return resolve('unavailable');
-        button.click();
-        resolve('sent');
-      }, 180);
-    }, 250));
+    const token = 'watchReplyResult';
+    window[token] = '';
+    const seq = window.appReplySeq = (window.appReplySeq || 0) + 1;
+    const guard = value => { if (window.appReplySeq === seq) window[token] = value; };
+    if (!signedIn) { guard('sign-in'); return 'kicked'; }
+    const thread = [...document.querySelectorAll('ytd-comments#comments ytd-comment-thread-renderer')]
+      .find(item => { const root = rootComment(item); return root && commentId(root) === ${JSON.stringify(commentIdValue)}; });
+    if (!thread) { guard('unavailable'); return 'kicked'; }
+    const row = rootComment(thread) || thread;
+    const editor = () => thread.querySelector('#reply-dialog [contenteditable="true"], '
+      + 'ytd-commentbox [contenteditable="true"]');
+    if (!editor()) {
+      row.querySelector('#reply-button-end button, #reply-button button')?.click();
+    }
+    setTimeout(() => {
+        if (window.appReplySeq !== seq) return;
+        const input = editor();
+        if (!input) { guard('unavailable'); return; }
+        const text = ${JSON.stringify(message)};
+        const read = () => (input.innerText || input.textContent || '').trim();
+        try {
+          input.focus();
+          const data = new DataTransfer();
+          data.setData('text/plain', text);
+          input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+        } catch (_) {}
+        setTimeout(() => {
+          if (window.appReplySeq !== seq) return;
+          if (read() !== text) {
+            try {
+              input.focus();
+              const selection = getSelection();
+              selection?.selectAllChildren(input);
+              try {
+                if (!document.execCommand('insertText', false, text)) {
+                  input.textContent = text;
+                }
+              } catch (_) {
+                input.textContent = text;
+              }
+              input.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: false,
+                inputType: 'insertText', data: text }));
+            } catch (_) {}
+          }
+          setTimeout(() => {
+            if (window.appReplySeq !== seq) return;
+            const button = thread.querySelector('#reply-dialog #submit-button button, '
+              + 'ytd-commentbox #submit-button button');
+            if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') {
+              guard('unavailable');
+              return;
+            }
+            button.click();
+            guard('sent');
+          }, 250);
+        }, 250);
+      }, 300);
+    return 'kicked';
+  `);
+}
+
+/**
+ * 评论区顶层代发评论（kick 脚本，结果写入 window.watchCommentResult）。
+ * 先点开 ytd-comments-header-renderer 内的 simplebox 占位框，再注入文本并点发送；
+ * 编辑器定位限定在 header 内，避免误取某条评论的回复框。
+ */
+export function postWatchComment(id: string, message: string): string {
+  return watchScript(id, `
+    const token = 'watchCommentResult';
+    window[token] = '';
+    const seq = window.appCommentSeq = (window.appCommentSeq || 0) + 1;
+    const guard = value => { if (window.appCommentSeq === seq) window[token] = value; };
+    if (!signedIn) { guard('sign-in'); return 'kicked'; }
+    const comments = document.querySelector('ytd-watch-flexy ytd-comments#comments');
+    const header = comments && comments.querySelector('ytd-comments-header-renderer');
+    if (!header) { guard('unavailable'); return 'kicked'; }
+    const editor = () => header.querySelector('ytd-commentbox [contenteditable="true"], '
+      + '#comment-dialog [contenteditable="true"]');
+    if (!editor()) {
+      const opener = header.querySelector('ytd-comment-simplebox-renderer, ytd-commentbox-renderer, '
+        + 'ytd-create-comment-renderer');
+      if (!opener) { guard('unavailable'); return 'kicked'; }
+      (opener.querySelector('#simplebox-button, #placeholder-area, [role="button"]') || opener).click();
+    }
+    setTimeout(() => {
+        if (window.appCommentSeq !== seq) return;
+        const input = editor();
+        if (!input) { guard('unavailable'); return; }
+        const text = ${JSON.stringify(message)};
+        const read = () => (input.innerText || input.textContent || '').trim();
+        try {
+          input.focus();
+          const data = new DataTransfer();
+          data.setData('text/plain', text);
+          input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+        } catch (_) {}
+        setTimeout(() => {
+          if (window.appCommentSeq !== seq) return;
+          if (read() !== text) {
+            try {
+              input.focus();
+              const selection = getSelection();
+              selection?.selectAllChildren(input);
+              try {
+                if (!document.execCommand('insertText', false, text)) {
+                  input.textContent = text;
+                }
+              } catch (_) {
+                input.textContent = text;
+              }
+              input.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: false,
+                inputType: 'insertText', data: text }));
+            } catch (_) {}
+          }
+          setTimeout(() => {
+            if (window.appCommentSeq !== seq) return;
+            const button = header.querySelector('ytd-commentbox #submit-button button, '
+              + '#comment-dialog #submit-button button, #submit-button button');
+            if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') {
+              guard('unavailable');
+              return;
+            }
+            button.click();
+            guard('sent');
+          }, 250);
+        }, 250);
+      }, 300);
+    return 'kicked';
   `);
 }
 

@@ -95,6 +95,15 @@ export class MpvPlayerController {
     nativeModule.setSuperResolutionEnabled(this.playerId, enabled);
   }
 
+  /**
+   * Install a process-wide native diagnostics log listener (black-screen
+   * diagnosis): native pipeline events arrive as plain text lines on the JS
+   * thread. Pass undefined to detach.
+   */
+  static setDiagLogListener(callback: ((line: string) => void) | undefined): void {
+    nativeModule.setDiagLogListener(callback);
+  }
+
   setEventCallback(callback: (type: number, value: number) => void): void {
     nativeModule.setEventCallback(this.playerId, callback);
   }

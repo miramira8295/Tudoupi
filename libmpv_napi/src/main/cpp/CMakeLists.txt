@@ -53,6 +53,7 @@ add_library(mpv_ohcodec_shim SHARED
 
 add_library(mpv_napi MODULE
     player_napi.cpp
+    diag_log.cpp
     global_napi.cpp
     media_info_napi.cpp
     mux_napi.cpp

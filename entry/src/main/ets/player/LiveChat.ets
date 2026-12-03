@@ -217,64 +217,98 @@ export function readLiveViewerCount(): string {
 })()`;
 }
 
-/** 在独立 live_chat 页面输入框中代发消息（kick 脚本，结果写入 window 变量）。 */
+/**
+ * 在独立 live_chat 页面输入框中代发消息（kick 脚本，结果写入 window 变量）。
+ * 登录判定用 ytcfg.LOGGED_IN（配置未就绪时最多等 3 秒）。
+ * 文本注入优先用合成 paste 事件：隐藏 WebView 里文档可能没有焦点，
+ * execCommand('insertText') 常常失效或 Polymer 不感知，导致发送按钮一直禁用；
+ * paste 事件由输入框自身的 onPaste 处理器消费，不依赖文档焦点。
+ * 失败再回退 execCommand / textContent；发送后校验输入框已被清空才报 'sent'。
+ */
 export function sendLiveChatMessage(message: string): string {
   return `(() => {
   const token = 'liveSendResult';
   window[token] = '';
-  const done = value => { window[token] = value; };
   const seq = window.appLiveSendSeq = (window.appLiveSendSeq || 0) + 1;
-  const guard = value => { if (window.appLiveSendSeq === seq) done(value); };
-  const signInLink = document.querySelector('a[href*="accounts.google.com"]');
-  if (signInLink) { guard('sign-in'); return 'kicked'; }
+  const guard = value => { if (window.appLiveSendSeq === seq) window[token] = value; };
+  const text = ${JSON.stringify(message)};
+  const findInput = () => document.querySelector('yt-live-chat-message-input-renderer #input[contenteditable], '
+    + 'yt-live-chat-text-input-field-renderer #input[contenteditable], div#input[contenteditable="true"]');
+  const readText = input => (input.innerText || input.textContent || '').replace(/\\u200b/g, '').trim();
   const attemptSend = attempt => {
     if (window.appLiveSendSeq !== seq) return;
-    const input = document.querySelector('div#input[contenteditable="true"]');
+    const cfg = window.ytcfg;
+    if (!cfg || !cfg.get || cfg.get('LOGGED_IN') !== true) {
+      if (!cfg && attempt < 6) {
+        setTimeout(() => attemptSend(attempt + 1), 500);
+        return;
+      }
+      guard('sign-in');
+      return;
+    }
+    const input = findInput();
     if (!input) {
-      if (attempt >= 10) {
-        guard('unavailable');
+      if (attempt >= 12) {
+        guard(document.querySelector('a[href*="accounts.google.com"]') ? 'sign-in' : 'unavailable');
         return;
       }
       setTimeout(() => attemptSend(attempt + 1), 500);
       return;
     }
+    const pressSend = tryCount => {
+      if (window.appLiveSendSeq !== seq) return;
+      const send = document.querySelector('yt-live-chat-message-input-renderer #send-button button, #send-button button');
+      if (send && !send.disabled && send.getAttribute('aria-disabled') !== 'true') {
+        send.click();
+      } else if (tryCount === 10) {
+        // 框架未响应合成文本时，回退用回车键触发发送。
+        const press = type => input.dispatchEvent(new KeyboardEvent(type,
+          { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        press('keydown');
+        press('keypress');
+        press('keyup');
+      }
+      setTimeout(() => {
+        if (window.appLiveSendSeq !== seq) return;
+        if (!readText(input)) {
+          guard('sent');
+          return;
+        }
+        if (tryCount >= 14) {
+          try { input.textContent = ''; } catch (_) {}
+          guard('unavailable');
+          return;
+        }
+        pressSend(tryCount + 1);
+      }, 350);
+    };
+    const fallback = () => {
+      if (window.appLiveSendSeq !== seq) return;
+      if (readText(input) !== text) {
+        try {
+          input.focus();
+          const selection = window.getSelection();
+          if (selection) selection.selectAllChildren(input);
+          try {
+            if (!document.execCommand('insertText', false, text)) {
+              input.textContent = text;
+            }
+          } catch (_) {
+            input.textContent = text;
+          }
+          input.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: false,
+            inputType: 'insertText', data: text }));
+        } catch (_) {}
+      }
+      setTimeout(() => pressSend(0), 200);
+    };
     try {
       input.focus();
-      const selection = window.getSelection();
-      if (selection) selection.selectAllChildren(input);
-      if (!document.execCommand('insertText', false, ${JSON.stringify(message)})) {
-        guard('unavailable');
-        return;
-      }
-      const clickSend = tryCount => {
-        if (window.appLiveSendSeq !== seq) return;
-        const send = document.querySelector('#send-button button');
-        if (!send) {
-          if (tryCount >= 10) {
-            guard('unavailable');
-            return;
-          }
-          setTimeout(() => clickSend(tryCount + 1), 200);
-          return;
-        }
-        if (send.disabled) {
-          if (tryCount >= 10) {
-            guard('unavailable');
-            return;
-          }
-          setTimeout(() => clickSend(tryCount + 1), 200);
-          return;
-        }
-        send.click();
-        setTimeout(() => {
-          if (window.appLiveSendSeq !== seq) return;
-          guard('sent');
-        }, 300);
-      };
-      setTimeout(() => clickSend(0), 200);
-    } catch (_) {
-      guard('unavailable');
-    }
+      const data = new DataTransfer();
+      data.setData('text/plain', text);
+      input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+    } catch (_) {}
+    setTimeout(() => fallback(), 250);
   };
   attemptSend(0);
   return 'kicked';

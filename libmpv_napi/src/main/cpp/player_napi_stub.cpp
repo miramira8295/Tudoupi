@@ -171,6 +171,12 @@ napi_value SetHttpProxyEnv(napi_env env, napi_callback_info /*info*/)
     return Undefined(env);
 }
 
+// No-op: native diag log bridge keeps the TS binding resolvable on x86_64.
+napi_value SetDiagLogListener(napi_env env, napi_callback_info /*info*/)
+{
+    return Undefined(env);
+}
+
 napi_value MuxAudioVideo(napi_env env, napi_callback_info /*info*/)
 {
     napi_throw_error(env, nullptr, "muxAudioVideo is unavailable on x86_64 stub (emulator UI only)");
@@ -261,6 +267,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"setVideoSurfaceSize", nullptr, NoopPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setVideoSurfaceId", nullptr, NoopPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setSuperResolutionEnabled", nullptr, NoopPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setDiagLogListener", nullptr, SetDiagLogListener, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setHttpProxyEnv", nullptr, SetHttpProxyEnv, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getDuration", nullptr, GetDuration, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setEventCallback", nullptr, NoopPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},

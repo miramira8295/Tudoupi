@@ -1,10 +1,27 @@
 import { MpvPlayerController, MediaStatus, PlaybackState, probeVideoSuperResolution } from '@yourpipe/libmpv-napi';
-import { hilog } from '../utils/AppHilog';
+import { hilog, recordNativeDiagLog } from '../utils/AppHilog';
 import { image } from '@kit.ImageKit';
 import { BackgroundPlayback } from './BackgroundPlayback';
 import { HdrSupport } from './HdrSupport';
 
 const TAG = 'MpvPlayer';
+
+// 原生诊断日志桥接只需安装一次（进程级 listener）；多次创建播放器时复用。
+let nativeDiagListenerInstalled = false;
+
+function installNativeDiagListener(): void {
+  if (nativeDiagListenerInstalled) {
+    return;
+  }
+  nativeDiagListenerInstalled = true;
+  try {
+    MpvPlayerController.setDiagLogListener((line: string): void => {
+      recordNativeDiagLog(line);
+    });
+  } catch (_) {
+    // 原生桥不可用时静默跳过，日志导出仅缺 native 段。
+  }
+}
 
 function isPrivateDownload(url: string): boolean {
   if (!url.startsWith('/data/storage/') || url.includes('/../')) {
@@ -79,6 +96,7 @@ export class MpvControlPlayer {
     this.wantsPlay = autoplay;
     this.clock = base;
     this.controller = new MpvPlayerController();
+    installNativeDiagListener();
     const allowed = surfaceId.length > 0 &&
       (url.startsWith('http://127.0.0.1:') || isPrivateDownload(url));
     if (allowed) {

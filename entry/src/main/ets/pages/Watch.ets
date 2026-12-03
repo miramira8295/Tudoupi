@@ -32,8 +32,8 @@ import { EMBED_ORIGIN, parseVideoId } from '../player/YouTubeLink';
 import { WatchParams } from '../catalog/Models';
 import { ShortsCounts } from '../feed/ShortsFeed';
 import { decodeWatchComments, decodeWatchDetails, readWatchComments, readWatchDetails, readWatchReplies, RelatedVideo,
-  postWatchReply, requestWatchComments, toggleWatchAction, toggleWatchSubscribe, watchCommentAction, WatchCommentsPage,
-  WatchDetails, WebComment }
+  postWatchComment, postWatchReply, requestWatchComments, toggleWatchAction, toggleWatchSubscribe, watchCommentAction,
+  WatchCommentsPage, WatchDetails, WebComment }
   from '../player/WatchDetails';
 import { HomeCache } from '../feed/HomeCache';
 import { googleLanguageOf, translateCommentBatch } from '../player/CommentTranslate';
@@ -140,6 +140,67 @@ function sabrVideoItagOf(quality: string, hwVp9: boolean, hwAv1: boolean): numbe
   }
 }
 
+/** fragment-probe.js 上报的原始视频格式条目（字段名压缩：i=itag h=height f=fps c=codec d=hdr）。 */
+interface RawVideoFormat {
+  i?: number;
+  h?: number;
+  f?: number;
+  c?: string;
+  d?: number;
+}
+
+/** 归一化后的视频格式：hdr 1=PQ 2=HLG，codec avc/vp9/av1/other。 */
+interface VideoFormatInfo {
+  itag: number;
+  height: number;
+  fps: number;
+  codec: string;
+  hdr: number;
+}
+
+function parseVideoFormats(raw: string): VideoFormatInfo[] {
+  const out: VideoFormatInfo[] = [];
+  let parsed: Object = new Object();
+  try {
+    parsed = JSON.parse(raw) as Object;
+  } catch (_) {
+    return out;
+  }
+  const items = parsed as RawVideoFormat[];
+  if (!Array.isArray(items)) {
+    return out;
+  }
+  for (const item of items) {
+    const itag = Number(item.i) || 0;
+    const height = Number(item.h) || 0;
+    if (itag <= 0 || height <= 0) {
+      continue;
+    }
+    const codecRaw = item.c ?? 'other';
+    const codec = codecRaw === 'avc' || codecRaw === 'vp9' || codecRaw === 'av1' ? codecRaw : 'other';
+    out.push({ itag: itag, height: height, fps: Number(item.f) || 0, codec: codec, hdr: Number(item.d) || 0 });
+  }
+  return out;
+}
+
+/** 档位标签：取该高度真实格式的最高帧率与 HDR 标记，如 1080p60、2160p60 HDR。 */
+function qualityLevelLabel(formats: VideoFormatInfo[], height: number): string {
+  let fps = 0;
+  let hdr = 0;
+  for (const fmt of formats) {
+    if (fmt.height !== height) {
+      continue;
+    }
+    if (fmt.fps > fps) {
+      fps = fmt.fps;
+    }
+    if (fmt.hdr > hdr) {
+      hdr = fmt.hdr;
+    }
+  }
+  return height.toString() + 'p' + (fps > 30 ? fps.toString() : '') + (hdr > 0 ? ' HDR' : '');
+}
+
 @Component
 struct ShortAction {
   @Prop icon: Resource;
@@ -207,6 +268,7 @@ export struct WatchPage {
   @State playerReady: boolean = false;
   @State nativeVideoHeight: number = 0;
   @State supportedQualities: SettingChoice[] = [];
+  private videoFormats: VideoFormatInfo[] = [];
   @State requestedQuality: string = '';
   private previousQuality?: string;
   @State nativeVisible: boolean = false;
@@ -306,6 +368,8 @@ export struct WatchPage {
   @State replyDraft: string = '';
   @State commentFeedback: string = '';
   @State commentActionBusy: boolean = false;
+  @State commentComposeOpen: boolean = false;
+  @State commentDraft: string = '';
   @State commentsBusy: boolean = false;
   @State commentsHasMore: boolean = false;
   @State commentsRetry: boolean = false;
@@ -1097,11 +1161,13 @@ export struct WatchPage {
     this.liveSendBusy = true;
     this.liveSendFeedback = '';
     try {
-      const status = await this.awaitDetailsScript(sendLiveChatMessage(message), 'liveSendResult', 60,
+      const status = await this.awaitDetailsScript(sendLiveChatMessage(message), 'liveSendResult', 85,
         this.liveChatSenderController);
       if (status === 'sent') {
         this.liveDraft = '';
         this.liveSendFeedback = tr('已发送', this.uiLocale);
+        this.liveFollowTail = true;
+        this.scrollLiveToBottom();
       } else if (status === 'sign-in') {
         this.liveSendFeedback = tr('登录后可发言', this.uiLocale);
       } else {
@@ -1361,9 +1427,20 @@ export struct WatchPage {
     this.restoreComments();
   }
 
+  /** 评论入口统一走这里：全屏展开覆盖层，竖屏切到评论标签页。 */
+  private openCommentsEntry(): void {
+    if (this.fullscreen) {
+      this.openComments();
+      return;
+    }
+    this.switchInfoTab(1);
+  }
+
   private closeComments(): void {
     this.stopComments();
     this.cancelReply();
+    this.commentComposeOpen = false;
+    this.commentDraft = '';
     this.commentFeedback = '';
     this.replyParent = undefined;
     this.commentsOpen = false;
@@ -1574,20 +1651,61 @@ export struct WatchPage {
     const generation = this.commentGeneration;
     this.commentActionBusy = true;
     try {
-      const result = await this.detailsController.runJavaScriptExt(postWatchReply(this.params.id, recipient.id, message));
+      // runJavaScriptExt 不等待脚本返回的 Promise，统一走 kick + window 变量轮询。
+      const status = await this.awaitDetailsScript(postWatchReply(this.params.id, recipient.id, message),
+        'watchReplyResult', 85);
       if (generation !== this.commentGeneration) {
         return;
       }
-      if (result.getString() === 'sent') {
+      if (status === 'sent') {
         this.cancelReply();
         this.commentFeedback = tr('已提交', this.uiLocale);
         this.loadCommentPage(Math.max(COMMENT_PAGE_SIZE, this.replies.length));
+      } else if (status === 'sign-in') {
+        this.commentFeedback = tr('登录后可回复', this.uiLocale);
       } else {
-        this.commentFeedback = result.getString() === 'sign-in' ? tr('登录后可回复', this.uiLocale) : tr('暂时无法发送回复，草稿已保留', this.uiLocale);
+        this.commentFeedback = tr('暂时无法发送回复，草稿已保留', this.uiLocale);
       }
     } catch (_) {
       if (generation === this.commentGeneration) {
         this.commentFeedback = tr('暂时无法发送回复，草稿已保留', this.uiLocale);
+      }
+    } finally {
+      this.commentActionBusy = false;
+    }
+  }
+
+  private cancelComment(): void {
+    this.commentDraft = '';
+    this.commentComposeOpen = false;
+  }
+
+  /** 评论区顶层"发表评论"：借助隐藏 watch 页的 simplebox 编辑器代发。 */
+  private async submitComment(): Promise<void> {
+    const message = this.commentDraft.trim();
+    if (!message || this.commentActionBusy || !this.params?.id) {
+      return;
+    }
+    const generation = this.commentGeneration;
+    this.commentActionBusy = true;
+    try {
+      const status = await this.awaitDetailsScript(postWatchComment(this.params.id, message),
+        'watchCommentResult', 85);
+      if (generation !== this.commentGeneration) {
+        return;
+      }
+      if (status === 'sent') {
+        this.cancelComment();
+        this.commentFeedback = tr('已提交', this.uiLocale);
+        this.loadCommentPage(COMMENT_PAGE_SIZE);
+      } else if (status === 'sign-in') {
+        this.commentFeedback = tr('登录后可评论', this.uiLocale);
+      } else {
+        this.commentFeedback = tr('暂时无法发布评论，草稿已保留', this.uiLocale);
+      }
+    } catch (_) {
+      if (generation === this.commentGeneration) {
+        this.commentFeedback = tr('暂时无法发布评论，草稿已保留', this.uiLocale);
       }
     } finally {
       this.commentActionBusy = false;
@@ -1944,6 +2062,7 @@ export struct WatchPage {
     this.sourceIdled = false;
     this.webTakeoverKept = false;
     this.relaySegmentsSeen = -1;
+    this.videoFormats = [];
     this.pendingFragments = undefined;
     this.sabrFailed = false;
     this.sabrStarting = false;
@@ -2742,7 +2861,9 @@ export struct WatchPage {
         hilog.info(0x0, TAG, 'SABR hw caps vp9=%{public}s av1=%{public}s',
           `${this.sabrHwVp9}`, `${this.sabrHwAv1}`);
       }
-      const itag = sabrVideoItagOf(this.activeQualityPreference(), this.sabrHwVp9, this.sabrHwAv1);
+      const picked = this.sabrPickVideoFormat(this.activeQualityPreference(), this.sabrHwVp9, this.sabrHwAv1);
+      const itag = picked !== null ? picked.itag :
+        sabrVideoItagOf(this.activeQualityPreference(), this.sabrHwVp9, this.sabrHwAv1);
       hilog.info(0x0, TAG, 'SABR session starting itag=%{public}d uaLen=%{public}d startMs=%{public}d',
         itag, wvUa.length, Math.round(this.requestedStart * 1000));
       let session = new SabrStreamSession(seed, seedUrl, wvUa, itag,
@@ -2753,8 +2874,9 @@ export struct WatchPage {
         session.close();
         return;
       }
-      if ((!ok || !session.relay) && itag > 200) {
-        // VP9/AV1 高清 itag 起播失败（片源无该档/服务器拒绝）：回退 AVC 1080p 重试一次。
+      const exotic = picked !== null ? picked.codec !== 'avc' : itag > 200;
+      if ((!ok || !session.relay) && exotic) {
+        // 非 AVC 档起播失败（片源无该档/服务器拒绝/格式不受支持）：回退 AVC 1080p 重试一次。
         session.close();
         hilog.warn(0x0, TAG, 'SABR itag=%{public}d start failed; retrying AVC 137', itag);
         session = new SabrStreamSession(seed, seedUrl, wvUa, 137,
@@ -2784,6 +2906,72 @@ export struct WatchPage {
       }
     } finally {
       this.sabrStarting = false;
+    }
+  }
+
+  /**
+   * SABR 视频档选择：优先真实格式清单命中具体 itag（含 1440p+ VP9/AV1 与 HDR 档）。
+   * 打分：硬解可用 > HDR > 帧率；清单缺失或档位不匹配时回退静态 itag 表（null）。
+   */
+  private sabrPickVideoFormat(quality: string, hwVp9: boolean, hwAv1: boolean): VideoFormatInfo | null {
+    const formats = this.videoFormats;
+    if (formats.length === 0 || quality === 'auto') {
+      return null;
+    }
+    const height = Number.parseInt(
+      STREAM_QUALITIES.find(option => option.value === quality)?.label || '0') || 0;
+    if (height <= 0) {
+      return null;
+    }
+    let best: VideoFormatInfo | null = null;
+    let bestScore = -1;
+    for (const fmt of formats) {
+      if (fmt.height !== height) {
+        continue;
+      }
+      const hwCodec = fmt.codec === 'avc' || (fmt.codec === 'vp9' && hwVp9) ||
+        (fmt.codec === 'av1' && hwAv1);
+      const score = (hwCodec ? 100 : 0) + (fmt.hdr > 0 ? 20 : 0) + Math.min(fmt.fps, 60);
+      if (score > bestScore) {
+        best = fmt;
+        bestScore = score;
+      }
+    }
+    if (best !== null) {
+      hilog.info(0x0, TAG, 'SABR format %{public}dp%{public}d %{public}s hdr=%{public}d -> itag %{public}d',
+        best.height, best.fps, best.codec, best.hdr, best.itag);
+    }
+    return best;
+  }
+
+  /** 用真实格式清单构建画质菜单：含 1080p+ 档与帧率/HDR 标注（如 2160p60 HDR）。 */
+  private applyVideoFormats(raw: string): void {
+    const formats = parseVideoFormats(raw);
+    if (formats.length === 0) {
+      return;
+    }
+    this.videoFormats = formats;
+    const heights: number[] = [];
+    for (const fmt of formats) {
+      if (!heights.includes(fmt.height)) {
+        heights.push(fmt.height);
+      }
+    }
+    heights.sort((a: number, b: number) => b - a);
+    const options: SettingChoice[] = [];
+    for (const height of heights) {
+      const match = STREAM_QUALITIES.find(option => option.label === height.toString() + 'p');
+      if (!match) {
+        continue;
+      }
+      options.push({ value: match.value, label: qualityLevelLabel(formats, height) });
+    }
+    if (options.length === 0) {
+      return;
+    }
+    const signature = options.map(option => option.label).join(',');
+    if (signature !== this.supportedQualities.map(option => option.label).join(',')) {
+      this.supportedQualities = options;
     }
   }
 
@@ -3021,7 +3209,9 @@ export struct WatchPage {
         this.openLink(this.params?.id || '', start, autoplay);
         return;
       }
-      if (sample?.qualities?.length) {
+      if (sample?.videoFormats) {
+        this.applyVideoFormats(sample.videoFormats);
+      } else if (sample?.qualities?.length) {
         const levels = sample.qualities;
         const options = STREAM_QUALITIES.filter(option => levels.includes(option.value));
         if (options.map(option => option.value).join(',') !== this.supportedQualities.map(option => option.value).join(',')) {
@@ -3753,6 +3943,20 @@ export struct WatchPage {
     clearTimeout(this.controlsTimer);
     this.videoControlsVisible = false;
     this.menu = '';
+    if (entered) {
+      // 全屏下简介/评论标签页不可见，收起评论避免后台空轮询。
+      if (this.commentsOpen) {
+        this.closeComments();
+      }
+    } else if (!this.initialVideo.shorts) {
+      if (this.commentsOpen && this.infoTab !== 1) {
+        // 从全屏返回时把仍在查看的评论带回标签页布局。
+        this.infoTab = 1;
+      } else if (!this.commentsOpen && this.infoTab === 1) {
+        // 全屏前收起的评论标签页：恢复加载。
+        this.openComments();
+      }
+    }
     if (entered && this.isPaused && !this.officialControls) {
       this.showVideoControls();
     }
@@ -3785,6 +3989,14 @@ export struct WatchPage {
 
   private handleBack(): boolean {
     if (this.initialVideo.shorts && this.commentsOpen) {
+      if (this.replyParent) {
+        this.backToComments();
+      } else {
+        this.closeComments();
+      }
+      return true;
+    }
+    if (this.fullscreen && this.commentsOpen) {
       if (this.replyParent) {
         this.backToComments();
       } else {
@@ -4946,6 +5158,13 @@ export struct WatchPage {
     return this.requestedQuality || (AppStorage.get<string>('playbackQuality') ?? DEFAULT_QUALITY);
   }
 
+  /** 当前渲染高度对应的菜单标签（带帧率/HDR），找不到时退回纯高度。 */
+  private currentQualityLabel(): string {
+    const option = this.supportedQualities.find(
+      item => Number.parseInt(item.label) === this.nativeVideoHeight);
+    return option ? option.label : this.nativeVideoHeight.toString() + 'p';
+  }
+
   private choosePlaybackQuality(value: string): void {
     this.menu = '';
     if (value === this.activeQualityPreference() || !this.params?.id) {
@@ -4953,8 +5172,8 @@ export struct WatchPage {
     }
     const native = this.nativeControl;
     const position = this.nativeVisible ? native?.currentTime() ?? this.playbackTime : this.playbackTime;
-    const resolution = this.nativeVideoHeight.toString() + 'p';
-    const current = this.supportedQualities.find(option => option.label === resolution)?.value;
+    const current = this.supportedQualities.find(
+      option => Number.parseInt(option.label) === this.nativeVideoHeight)?.value;
     if (current === value) {
       this.requestedQuality = value;
       return;
@@ -5004,7 +5223,7 @@ export struct WatchPage {
   @Builder
   qualityMenu() {
     Column({ space: 4 }) {
-      Text(this.nativeVideoHeight > 0 ? tr('当前画质 · ', this.uiLocale) + this.nativeVideoHeight.toString() + 'p' : tr('画质', this.uiLocale))
+      Text(this.nativeVideoHeight > 0 ? tr('当前画质 · ', this.uiLocale) + this.currentQualityLabel() : tr('画质', this.uiLocale))
         .fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK).margin({ bottom: 4 })
       Scroll() {
         Column({ space: 2 }) {
@@ -5049,6 +5268,14 @@ export struct WatchPage {
         systemMaterial: this.menuGlass,
         onStateChange: event => { if (!event.isVisible && this.menu === 'cc') { this.menu = ''; } }
       })
+    if (this.fullscreen) {
+      // 全屏下没有标签页入口，头部补一个评论区按钮；竖屏走简介页预览卡/评论标签页。
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.message')).fontSize(17).fontColor([SURFACE])
+      }.width(40).height(40).backgroundColor(Color.Transparent)
+        .accessibilityText(tr('展开评论', this.uiLocale))
+        .onClick(() => this.openCommentsEntry())
+    }
     }
     if (this.nativeMpv()) {
       Button(tr('统计', this.uiLocale), { type: ButtonType.Capsule }).height(40).padding({ left: 9, right: 9 }).fontSize(13)
@@ -5240,8 +5467,8 @@ export struct WatchPage {
     if (!task || !id) {
       return;
     }
-    const quality = this.supportedQualities.find(option => option.label === this.nativeVideoHeight.toString() + 'p')
-      ?.value ?? '';
+    const quality = this.supportedQualities.find(
+      option => Number.parseInt(option.label) === this.nativeVideoHeight)?.value ?? '';
     const height = Number.parseInt(STREAM_QUALITIES.find(option => option.value === quality)?.label || '0') || 0;
     try {
       this.downloadController.loadUrl(youtubeLocalizedUrl(EMBED_ORIGIN + '/watch?v=' + id +
@@ -5720,6 +5947,24 @@ export struct WatchPage {
     }.width('100%').padding({ left: 16, right: 16, bottom: 8 })
   }
 
+  /** 评论区顶层"发表评论"编辑器：文本 + 发送，经隐藏 watch 页 simplebox 代发。 */
+  @Builder
+  commentComposer() {
+    Column({ space: 6 }) {
+      Row() {
+        Text(tr('发表评论', this.uiLocale)).fontSize(12).fontColor(SECONDARY).layoutWeight(1)
+        Button(tr('取消', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).height(32).fontColor(SECONDARY)
+          .onClick(() => this.cancelComment())
+      }.width('100%')
+      Row({ space: 8 }) {
+        TextArea({ placeholder: tr('发表公开评论', this.uiLocale), text: this.commentDraft }).layoutWeight(1).height(42).fontSize(14)
+          .maxLength(10000).onChange(value => { this.commentDraft = value; })
+        Button(tr('发送', this.uiLocale), { type: ButtonType.Capsule }).height(36).fontSize(13).backgroundColor(this.accent)
+          .enabled(Boolean(this.commentDraft.trim()) && !this.commentActionBusy).onClick(() => { this.submitComment(); })
+      }.width('100%')
+    }.width('100%').padding({ left: 16, right: 16, bottom: 8 })
+  }
+
   @Builder
   commentsFooter(count: number, more: boolean, nested: boolean) {
     if (this.commentsBusy) {
@@ -5771,6 +6016,16 @@ export struct WatchPage {
             if (!this.commentsBusy && !this.commentsRetry && this.comments.length === 0) {
               Text(this.commentNotice || tr('暂无评论', this.uiLocale)).fontSize(14).fontColor(SECONDARY)
             }
+            if (!this.commentComposeOpen && !this.replyDraftTo) {
+              Text(tr('发表评论', this.uiLocale)).fontSize(14).fontColor(SECONDARY)
+                .width('100%').padding({ left: 15, right: 15, top: 11, bottom: 11 })
+                .borderRadius(19).backgroundColor(PALE).textAlign(TextAlign.Start)
+                .accessibilityText(tr('发表评论', this.uiLocale))
+                .onClick(() => {
+                  this.commentFeedback = '';
+                  this.commentComposeOpen = true;
+                })
+            }
             ForEach(this.comments, (comment: WebComment) => {
               this.commentRow(comment, false)
             }, (comment: WebComment) => comment.id + comment.repliesLabel + comment.likes + comment.liked + comment.disliked)
@@ -5813,6 +6068,8 @@ export struct WatchPage {
       }
       if (this.replyDraftTo) {
         this.replyComposer()
+      } else if (this.commentComposeOpen) {
+        this.commentComposer()
       }
     }.width('100%').layoutWeight(1).backgroundColor($r('app.color.page_surface'))
   }
@@ -5897,6 +6154,14 @@ export struct WatchPage {
           this.commentsPanel(true)
         }.width('100%').height('68%').borderRadius({ topLeft: 24, topRight: 24 })
           .clip(true).backgroundColor($r('app.color.page_surface')).zIndex(5)
+      }
+      if (this.fullscreen && !this.initialVideo.shorts && !this.minimized && !this.systemPip &&
+        this.commentsOpen) {
+        // 全屏播放时的评论区入口：底部 68% 覆盖层，可看评论/回复，返回键或关闭按钮收起。
+        Column() {
+          this.commentsPanel(true)
+        }.width('100%').height('68%').borderRadius({ topLeft: 24, topRight: 24 })
+          .clip(true).backgroundColor($r('app.color.page_surface')).zIndex(6)
       }
     }.width('100%').height('100%')
   }

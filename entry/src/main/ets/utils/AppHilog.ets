@@ -223,6 +223,14 @@ export function isAppHilogRecording(): boolean {
   return store.isRecording();
 }
 
+/**
+ * 单条 native(C++)诊断日志：由 setDiagLogListener 桥接回 ArkTS。
+ * 'W' 级别保证未开启“记录日志”时也进入环形缓冲，黑屏排查可随时导出。
+ */
+export function recordNativeDiagLog(line: string): void {
+  record('W', 'NativeDiag', line);
+}
+
 /** 单条本应用故障日志（faultlogger）：面板摘要行 + 导出全文。 */
 export interface SelfFaultLog {
   summaryLine: string;

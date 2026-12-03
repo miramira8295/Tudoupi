@@ -12,6 +12,7 @@
 #include <napi/native_api.h>
 #include <native_window/external_window.h>
 
+#include "diag_log.h"
 #include "global_napi.h"
 #include "hwdec_probe.h"
 #include "vpe_super_resolution.h"
@@ -239,6 +240,7 @@ void LogMpvError(const char* action, int error)
     if (error < 0) {
         const char* message = Mpv().error_string ? Mpv().error_string(error) : "unknown mpv error";
         OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "mpv", "%{public}s failed: %{public}s", action, message);
+        mpv_diag::Log("mpv error: %s failed: %s", action, message);
     }
 }
 
@@ -246,6 +248,7 @@ void SetMediaStatus(PlayerContext& ctx, int32_t status, const char* reason)
 {
     ctx.mediaStatus.store(status);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv-status", "%{public}s status=0x%{public}x", reason, status);
+    mpv_diag::Log("status: %s status=0x%x", reason, status);
 }
 
 void SetTransientBuffering(PlayerContext& ctx, bool seeking, const char* reason)
@@ -263,6 +266,7 @@ void SetTransientBuffering(PlayerContext& ctx, bool seeking, const char* reason)
     status &= ~(kStatusBuffered | kStatusEnd | kStatusInvalid | kStatusUnloaded);
     ctx.mediaStatus.store(status);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv-status", "%{public}s status=0x%{public}x", reason, status);
+    mpv_diag::Log("buffering: %s status=0x%x", reason, status);
 }
 
 void StartCommandLoop(PlayerContext& ctx)
@@ -857,6 +861,8 @@ void StartEventLoop(PlayerContext& ctx)
                 } else if (end->reason == MPV_END_FILE_REASON_ERROR) {
                     SetMediaStatus(ctx, kStatusInvalid, "end-file-error");
                     ctx.state.store(kStateStopped);
+                    mpv_diag::Log("end-file error: %s",
+                                  Mpv().error_string ? Mpv().error_string(end->error) : "unknown mpv error");
                 } else if (end->reason == MPV_END_FILE_REASON_STOP || end->reason == MPV_END_FILE_REASON_QUIT) {
                     SetMediaStatus(ctx, ctx.mediaUrl.empty() ? kStatusNoMedia : kStatusUnloaded, "end-file-stop");
                     ctx.state.store(kStateStopped);
@@ -874,6 +880,18 @@ void StartEventLoop(PlayerContext& ctx)
                 OH_LOG_Print(LOG_APP, level, 0xFF00, "mpv-core", "[%{public}s] %{public}s",
                              message->prefix ? message->prefix : "mpv",
                              message->text ? message->text : "");
+                // Mirror mpv core warn/error lines (request_log_messages level)
+                // into the in-app diag log — VO/render errors surface here.
+                if (message->text != nullptr && message->text[0] != '\0') {
+                    string text = message->text;
+                    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+                        text.pop_back();
+                    }
+                    if (!text.empty()) {
+                        mpv_diag::Log("mpv-core [%s] %s",
+                                      message->prefix ? message->prefix : "mpv", text.c_str());
+                    }
+                }
             }
         }
         ctx.eventLoopRunning = false;
@@ -989,6 +1007,7 @@ void ApplySurfaceSize(PlayerContext& ctx)
     OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv",
                  "ApplySurfaceSize: %{public}dx%{public}d -> %{public}s",
                  ctx.surfaceWidth, ctx.surfaceHeight, buf);
+    mpv_diag::Log("surface-size %dx%d", ctx.surfaceWidth, ctx.surfaceHeight);
 }
 
 void ApplyWindowOption(PlayerContext& ctx)
@@ -1045,6 +1064,7 @@ void ApplyWindowOption(PlayerContext& ctx)
     }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv", "wid=%{public}s source=%{public}s",
                  wid.c_str(), widSource);
+    mpv_diag::Log("wid=%s source=%s", wid.c_str(), widSource);
 }
 
 // ---------------------------------------------------------------------------
@@ -1064,6 +1084,7 @@ void OnVpeError(void* context, int32_t errorCode)
     PlayerContext* ctx = static_cast<PlayerContext*>(context);
     OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "mpv",
                  "VPE: processing error %{public}d, falling back to direct path", errorCode);
+    mpv_diag::Log("VPE processing error %d, falling back to direct path", errorCode);
     PostCommand(*ctx, [](PlayerContext& workerCtx) {
         TeardownSuperResolution(workerCtx, "vpe-error");
     });
@@ -1084,8 +1105,10 @@ bool SetupSuperResolution(PlayerContext& ctx)
         return false;
     }
     if (!vpe_sr::StartChain(ctx.vpe, outputSurfaceId, &ctx, OnVpeError)) {
+        mpv_diag::Log("VPE setup failed, staying on direct path");
         return false;
     }
+    mpv_diag::Log("VPE setup ok, re-routing wid to VPE input");
     // Re-route wid: mpv now renders into the VPE input surface.
     ApplyWindowOption(ctx);
     return true;
@@ -1097,6 +1120,7 @@ void TeardownSuperResolution(PlayerContext& ctx, const char* reason)
         return;
     }
     vpe_sr::StopChain(ctx.vpe, reason);
+    mpv_diag::Log("VPE teardown (%s), back to direct path", reason);
     // Back to the direct XComponent surface.
     ApplyWindowOption(ctx);
 }
@@ -1560,6 +1584,8 @@ napi_value SetVideoSurfaceId(napi_env env, napi_callback_info info)
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv",
                              "surface redirect old=%{public}s new=%{public}s (lightweight swap)",
                              previousSurfaceId.c_str(), surfaceId.c_str());
+                mpv_diag::Log("surface redirect old=%s new=%s (lightweight swap)",
+                              previousSurfaceId.c_str(), surfaceId.c_str());
                 PostCommand(ctx, [](PlayerContext& workerCtx) {
                     // The VPE chain's output window is bound to the previous
                     // surfaceId: rebuild it against the new surface when wanted.
@@ -2174,6 +2200,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"setVideoSurfaceSize", nullptr, SetVideoSurfaceSize, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setVideoSurfaceId", nullptr, SetVideoSurfaceId, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setSuperResolutionEnabled", nullptr, SetSuperResolutionEnabled, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setDiagLogListener", nullptr, mpv_diag::SetDiagLogListener, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setHttpProxyEnv", nullptr, SetHttpProxyEnv, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getDuration", nullptr, GetDuration, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setEventCallback", nullptr, SetEventCallback, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -342,6 +342,46 @@
         } catch (_) {}
       }
     };
+    // 真实视频格式清单：getAvailableQualityLevels 只反映页内 MSE 可播集合
+    // （ArkWeb 下封顶 1080p AVC、无 HDR 档），原生 SABR 管线能力更高，画质
+    // 菜单与 itag 选择须取自播放器响应的 adaptiveFormats（含 1440p+ 的
+    // VP9/AV1 与 HDR 档）。字段名压缩：i=itag h=height f=fps c=codec d=hdr(1=PQ 2=HLG)。
+    let videoFormats = '';
+    let formatsVideoId = '';
+    const refreshVideoFormats = () => {
+      const player = playerOf();
+      const response = player && typeof player.getPlayerResponse === 'function' ?
+        player.getPlayerResponse() : null;
+      const formats = response?.streamingData?.adaptiveFormats ||
+        globalThis.ytInitialPlayerResponse?.streamingData?.adaptiveFormats;
+      const videoId = response?.videoDetails?.videoId ||
+        globalThis.ytInitialPlayerResponse?.videoDetails?.videoId || '';
+      if (!Array.isArray(formats) || !formats.length || !videoId || videoId === formatsVideoId) return;
+      const seen = new Set();
+      const list = [];
+      for (const fmt of formats) {
+        const itag = Number(fmt?.itag) || 0;
+        const height = Number(fmt?.height) || 0;
+        const mime = typeof fmt?.mimeType === 'string' ? fmt.mimeType : '';
+        if (!itag || !height || !/^video\//i.test(mime)) continue;
+        if (seen.has(itag)) continue;
+        seen.add(itag);
+        let codec = 'other';
+        if (/av01/i.test(mime)) codec = 'av1';
+        else if (/vp0?9/i.test(mime)) codec = 'vp9';
+        else if (/avc[13]/i.test(mime)) codec = 'avc';
+        let hdr = 0;
+        const transfer = typeof fmt?.colorTransfer === 'string' ? fmt.colorTransfer : '';
+        if (transfer === 'smpte2084') hdr = 1;
+        else if (transfer === 'arib-std-b67') hdr = 2;
+        list.push({ i: itag, h: height, f: Number(fmt?.fps) || 0, c: codec, d: hdr });
+        if (list.length >= 24) break;
+      }
+      if (list.length) {
+        formatsVideoId = videoId;
+        videoFormats = JSON.stringify(list);
+      }
+    };
     addEventListener('loadedmetadata', selectQuality, true);
     addEventListener('canplay', selectQuality, true);
     addEventListener('playing', selectQuality, true);
@@ -373,6 +413,7 @@
         const ready = !!(player && typeof player.getPlayerState === 'function' &&
           player.getPlayerResponse?.()?.videoDetails);
         if (ready) selectQuality();
+        refreshVideoFormats();
         let error = videoError;
         if (ready && !error) {
           const status = player.getPlayerResponse?.()?.playabilityStatus?.status;
@@ -385,7 +426,7 @@
           error, rate: ready ? player.getPlaybackRate?.() || 1 : 1,
           rates: ready ? player.getAvailablePlaybackRates?.() || [1] : [1],
           captionSize: -9, qualities, pipReady: false, videoCodec: 'avc',
-          pipStatus: '', pipDetail: '', pipSequence: 0 };
+          videoFormats, pipStatus: '', pipDetail: '', pipSequence: 0 };
       },
       toggle() {
         const player = playerOf();

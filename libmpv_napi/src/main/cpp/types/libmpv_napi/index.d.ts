@@ -115,6 +115,13 @@ export interface NativeMpvPlayerModule {
    */
   setSuperResolutionEnabled: (playerId: string, enabled: boolean) => void;
   /**
+   * Install a process-wide native diagnostics log listener: native playback
+   * pipeline events (wid routing, VPE super-resolution chain transitions,
+   * mpv core warnings/errors, mpv API failures) are forwarded as plain text
+   * lines to the callback on the JS thread. Pass undefined to detach.
+   */
+  setDiagLogListener: (callback: ((line: string) => void) | undefined) => void;
+  /**
    * Set/clear the process-level HTTP proxy env (http_proxy / no_proxy) honored
    * by the vendored FFmpeg for MPV-direct fetches (HLS masters/segments,
    * sub-add subtitles). A non-empty URL may embed user:pass; an empty string

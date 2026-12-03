@@ -13,6 +13,7 @@ export interface PlayerState {
   pipReady: boolean;
   videoCodec: string;
   qualities?: string[];
+  videoFormats?: string;
   pipStatus: string;
   pipDetail: string;
   pipSequence: number;

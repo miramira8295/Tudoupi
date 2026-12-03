@@ -1,6 +1,6 @@
 import { videoCard } from '../components/VideoCard';
 import { webview } from '@kit.ArkWeb';
-import { SymbolGlyphModifier, uiMaterial, window } from '@kit.ArkUI';
+import { SymbolGlyphModifier, uiMaterial, window, curves } from '@kit.ArkUI';
 import { bundleManager, common, ConfigurationConstant, Want } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { hilog, clearAppHilog, exportAppHilog, readAppHilog, readSelfFaultLogs, startAppHilogRecording,
@@ -159,7 +159,7 @@ struct Index {
   @StorageLink('playbackQuality') quality: string = DEFAULT_QUALITY;
   @StorageLink('resumeEnabled') resumeEnabled: boolean = true;
   @StorageLink('hwdecEnabled') hwdecEnabled: boolean = true;
-  @StorageLink('srEnabled') srEnabled: boolean = probeVideoSuperResolution();
+  @StorageLink('srEnabled') srEnabled: boolean = false;
   /** 设备是否支持华为超分（VPE 细节增强）；进程内缓存探针。 */
   private srSupported: boolean = probeVideoSuperResolution();
   @StorageLink('loginPlayback') loginPlayback: boolean = true;
@@ -177,6 +177,12 @@ struct Index {
   @State publicFallback: boolean = false;
   @State homeCards: HomeCard[] = [];
   @State homeBooted: boolean = false;
+  @State splashVisible: boolean = true;
+  @State splashLogoScale: number = 0.86;
+  @State splashLogoOpacity: number = 0;
+  @State splashWordOpacity: number = 0;
+  @State splashWordRise: number = 14;
+  private splashTimers: number[] = [];
   @State homeWebRevision: number = 0;
   @State homeLoading: boolean = true;
   @State homeRefreshing: boolean = false;
@@ -294,6 +300,7 @@ struct Index {
   private tabParticleCache: TabParticleOptions[] = [];
 
   aboutToAppear(): void {
+    this.playSplashIntro();
     this.loadAppearance().then(() => this.loadCachedHome());
     this.loadProxyConfig();
     this.loadSubtitleLlmConfig();
@@ -316,6 +323,8 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.splashTimers.forEach((timerId: number) => clearTimeout(timerId));
+    this.splashTimers = [];
     this.homeGeneration++;
     this.shortsGeneration++;
     this.shortsRefreshGeneration++;
@@ -378,8 +387,8 @@ struct Index {
       this.resumeEnabled = resume !== false;
       const hwdec = await this.appearance.get('hwdecEnabled', true);
       this.hwdecEnabled = hwdec !== false;
-      const sr = await this.appearance.get('srEnabled', this.srSupported);
-      this.srEnabled = this.srSupported && sr !== false;
+      const sr = await this.appearance.get('srEnabled', false);
+      this.srEnabled = this.srSupported && sr === true;
       const loginPlayback = await this.appearance.get('loginPlayback', true);
       this.loginPlayback = loginPlayback !== false;
       const autoTranslate = await this.appearance.get('autoTranslate', true);
@@ -2964,6 +2973,48 @@ struct Index {
       .accessibilityLevel(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? 'no-hide-descendants' : 'auto')
   }
 
+  /** 冷启动开屏：遮罩无缝衔接系统启动窗，图标弹性入场、字标上浮，随后整体淡出露出首页。 */
+  private playSplashIntro(): void {
+    const ui = this.getUIContext();
+    this.splashTimers.push(setTimeout(() => {
+      ui.animateTo({ duration: 520, curve: curves.springMotion(0.5, 0.82) }, () => {
+        this.splashLogoScale = 1;
+      });
+      ui.animateTo({ duration: 240, curve: Curve.EaseOut }, () => {
+        this.splashLogoOpacity = 1;
+      });
+    }, 40));
+    this.splashTimers.push(setTimeout(() => {
+      ui.animateTo({ duration: 340, curve: Curve.EaseOut }, () => {
+        this.splashWordOpacity = 1;
+        this.splashWordRise = 0;
+      });
+    }, 300));
+    this.splashTimers.push(setTimeout(() => {
+      this.splashVisible = false;
+    }, 1100));
+  }
+
+  @Builder
+  splashVeil() {
+    Stack() {
+      Column({ space: 18 }) {
+        Image($r('app.media.tudoupi_icon'))
+          .width(96).height(96).borderRadius(23).objectFit(ImageFit.Cover)
+          .scale({ x: this.splashLogoScale, y: this.splashLogoScale })
+          .opacity(this.splashLogoOpacity)
+        Image($r('app.media.tudoupi_wordmark_light'))
+          .width(132).height(47).objectFit(ImageFit.Contain)
+          .opacity(this.splashWordOpacity)
+          .translate({ y: this.splashWordRise })
+      }.justifyContent(FlexAlign.Center)
+    }
+    .width('100%').height('100%')
+    .backgroundColor($r('app.color.launch_background'))
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    .transition(TransitionEffect.OPACITY.animation({ duration: 380, curve: Curve.EaseInOut }))
+  }
+
   @Builder
   contentLayer() {
     Stack({ alignContent: Alignment.BottomEnd }) {
@@ -3035,6 +3086,9 @@ struct Index {
         .hitTestBehavior(HitTestMode.None)
       this.contentLayer()
       PotTokenWebRuntime()
+      if (this.splashVisible) {
+        this.splashVeil()
+      }
     }.width('100%').height('100%')
   }
 }

@@ -1,5 +1,7 @@
 #include "vpe_super_resolution.h"
 
+#include "diag_log.h"
+
 #include <dlfcn.h>
 #include <hilog/log.h>
 #include <native_window/external_window.h>
@@ -203,6 +205,7 @@ bool IsSupported()
         OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv",
                      "VPE: detail enhancer probe -> %{public}s (create=%{public}d)",
                      supported ? "supported" : "unsupported", error);
+        mpv_diag::Log("VPE probe: %s (create=%d)", supported ? "supported" : "unsupported", error);
     });
     return supported;
 }
@@ -215,6 +218,9 @@ bool StartChain(VpeChain& chain, uint64_t outputSurfaceId, void* onErrorContext,
     }
     const VpeApi* api = GetVpeApi();
     if (api == nullptr || outputSurfaceId == 0 || onError == nullptr) {
+        mpv_diag::Log("VPE start rejected: api=%s outputSurfaceId=%llu",
+                      api == nullptr ? "unavailable" : "ok",
+                      static_cast<unsigned long long>(outputSurfaceId));
         return false;
     }
 
@@ -229,6 +235,7 @@ bool StartChain(VpeChain& chain, uint64_t outputSurfaceId, void* onErrorContext,
     if (error != kVideoProcessingSuccess || next.processor == nullptr) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "mpv",
                      "VPE: create detail enhancer failed (%{public}d)", error);
+        mpv_diag::Log("VPE create detail enhancer failed (%d)", error);
         ReleaseChain(*api, next);
         return false;
     }
@@ -236,6 +243,7 @@ bool StartChain(VpeChain& chain, uint64_t outputSurfaceId, void* onErrorContext,
     if (error != kVideoProcessingSuccess || next.callback == nullptr) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "mpv",
                      "VPE: callback create failed (%{public}d)", error);
+        mpv_diag::Log("VPE callback create failed (%d)", error);
         ReleaseChain(*api, next);
         return false;
     }
@@ -243,6 +251,7 @@ bool StartChain(VpeChain& chain, uint64_t outputSurfaceId, void* onErrorContext,
     if (error != kVideoProcessingSuccess) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "mpv",
                      "VPE: bind onError failed (%{public}d)", error);
+        mpv_diag::Log("VPE bind onError failed (%d)", error);
         ReleaseChain(*api, next);
         return false;
     }
@@ -251,6 +260,7 @@ bool StartChain(VpeChain& chain, uint64_t outputSurfaceId, void* onErrorContext,
     if (error != kVideoProcessingSuccess) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "mpv",
                      "VPE: register callback failed (%{public}d)", error);
+        mpv_diag::Log("VPE register callback failed (%d)", error);
         ReleaseChain(*api, next);
         return false;
     }
@@ -260,6 +270,8 @@ bool StartChain(VpeChain& chain, uint64_t outputSurfaceId, void* onErrorContext,
         OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "mpv",
                      "VPE: create output window from surfaceId %{public}llu failed (%{public}d)",
                      static_cast<unsigned long long>(outputSurfaceId), error);
+        mpv_diag::Log("VPE create output window from surfaceId %llu failed (%d)",
+                      static_cast<unsigned long long>(outputSurfaceId), error);
         ReleaseChain(*api, next);
         return false;
     }
@@ -267,6 +279,7 @@ bool StartChain(VpeChain& chain, uint64_t outputSurfaceId, void* onErrorContext,
     if (error != kVideoProcessingSuccess) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "mpv",
                      "VPE: set output surface failed (%{public}d)", error);
+        mpv_diag::Log("VPE set output surface failed (%d)", error);
         ReleaseChain(*api, next);
         return false;
     }
@@ -286,6 +299,7 @@ bool StartChain(VpeChain& chain, uint64_t outputSurfaceId, void* onErrorContext,
     if (error != kVideoProcessingSuccess || next.inputWindow == nullptr) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "mpv",
                      "VPE: get input surface failed (%{public}d)", error);
+        mpv_diag::Log("VPE get input surface failed (%d)", error);
         ReleaseChain(*api, next);
         return false;
     }
@@ -293,6 +307,7 @@ bool StartChain(VpeChain& chain, uint64_t outputSurfaceId, void* onErrorContext,
     if (error != 0 || next.inputSurfaceId == 0) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "mpv",
                      "VPE: input surfaceId query failed (%{public}d)", error);
+        mpv_diag::Log("VPE input surfaceId query failed (%d)", error);
         ReleaseChain(*api, next);
         return false;
     }
@@ -300,6 +315,7 @@ bool StartChain(VpeChain& chain, uint64_t outputSurfaceId, void* onErrorContext,
     if (error != kVideoProcessingSuccess) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "mpv",
                      "VPE: start failed (%{public}d)", error);
+        mpv_diag::Log("VPE start failed (%d)", error);
         ReleaseChain(*api, next);
         return false;
     }
@@ -308,6 +324,8 @@ bool StartChain(VpeChain& chain, uint64_t outputSurfaceId, void* onErrorContext,
     OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv",
                  "VPE: super-resolution chain active, input surfaceId %{public}llu",
                  static_cast<unsigned long long>(chain.inputSurfaceId));
+    mpv_diag::Log("VPE super-resolution chain active, input surfaceId %llu",
+                  static_cast<unsigned long long>(chain.inputSurfaceId));
     return true;
 }
 
@@ -329,6 +347,7 @@ void StopChain(VpeChain& chain, const char* reason)
     }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv",
                  "VPE: super-resolution chain stopped (%{public}s)", reason);
+    mpv_diag::Log("VPE super-resolution chain stopped (%s)", reason);
 }
 
 void RegisterVpeProbeModule(napi_env env, napi_value exports)
