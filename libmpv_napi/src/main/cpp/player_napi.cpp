@@ -1111,6 +1111,27 @@ bool SetupSuperResolution(PlayerContext& ctx)
         mpv_diag::Log("VPE setup failed, staying on direct path");
         return false;
     }
+    // Verify the input queue has a live consumer before mpv's Vulkan
+    // swapchain attaches to it: on firmware where the VPE service accepts
+    // every client API call but never engages the pipeline, the first
+    // requestBuffer fails and mpv would present into a dead queue (black
+    // screen). Failure tears the chain down (VPE disabled for this process)
+    // and keeps the direct path.
+    if (!vpe_sr::VerifyInputPipeline(ctx.vpe)) {
+        vpe_sr::StopChain(ctx.vpe, "input-verification-failed");
+        mpv_diag::Log("VPE input pipeline dead, staying on direct path");
+        return false;
+    }
+    // Kill the colorspace hint BEFORE the wid hot-swap: with
+    // target-colorspace-hint=yes vo_gpu-next calls pl_swapchain_colorspace_hint
+    // while the swapchain is migrating to/from the VPE input surface, and the
+    // OHOS libplacebo fork guards that path with assert(ok) in
+    // vk_sw_colorspace_hint (SIGABRT on the vo thread). VPE is SDR-only (HDR
+    // sources release the chain via the entry-layer gate), so the hint buys
+    // nothing while the chain is engaged.
+    if (ctx.initialized) {
+        SetMpvStringProperty(ctx, "target-colorspace-hint", "no", "disable colorspace hint for VPE chain");
+    }
     mpv_diag::Log("VPE setup ok, re-routing wid to VPE input");
     // Re-route wid: mpv now renders into the VPE input surface.
     ApplyWindowOption(ctx);
@@ -1126,6 +1147,14 @@ void TeardownSuperResolution(PlayerContext& ctx, const char* reason)
     mpv_diag::Log("VPE teardown (%s), back to direct path", reason);
     // Back to the direct XComponent surface.
     ApplyWindowOption(ctx);
+    // Re-arm the colorspace hint only after the wid re-route was issued: mpv
+    // dispatches both property changes in order, so the VO first swaps the
+    // swapchain onto the direct surface and only then resumes hinting. The
+    // hint never runs against the destroyed VPE input surface, which is what
+    // tripped assert(ok) in the fork's vk_sw_colorspace_hint.
+    if (ctx.initialized) {
+        SetMpvStringProperty(ctx, "target-colorspace-hint", "yes", "restore colorspace hint on direct path");
+    }
 }
 
 bool EnsureMpv(PlayerContext& ctx)
@@ -1218,7 +1247,16 @@ bool EnsureMpv(PlayerContext& ctx)
         // (The earlier "very dark" result came from the hint being on but the
         // surface NOT being routed to the HDR pipeline — the missing piece was
         // SET_SOURCE_TYPE=VIDEO, now set in vo_ohos_init.)
-        SetOptionString(ctx.mpv, "target-colorspace-hint", "yes");
+        // When the VPE chain engaged before mpv existed (entry calls
+        // setSuperResolutionEnabled(true) before setMedia), the VO is created
+        // directly on the VPE input surface and hinting there is both useless
+        // and the SIGABRT trigger (assert(ok) in the fork's
+        // vk_sw_colorspace_hint when the chain is later released and the wid
+        // hot-swaps). Keep the option off from the start in that case;
+        // TeardownSuperResolution re-arms it when the chain is released back
+        // to the direct path. Deferred engagement (chain starts after init)
+        // is handled by SetupSuperResolution's own hint kill.
+        SetOptionString(ctx.mpv, "target-colorspace-hint", ctx.vpe.active ? "no" : "yes");
         // target-colorspace-hint-mode=source: tag the surface after the
         // *content's* colorspace, NOT the display capability.
         //
@@ -1305,9 +1343,17 @@ bool EnsureMpv(PlayerContext& ctx)
 
 void DestroyMpv(PlayerContext& ctx)
 {
-    // Release the VPE chain (and its native windows) while mpv still exists so
-    // ApplyWindowOption can safely re-route during teardown.
-    TeardownSuperResolution(ctx, "destroy");
+    // Release the VPE chain (and its native windows) only. Do NOT re-route
+    // the dying mpv onto the direct surface: the wid change is async, races
+    // mpv_terminate_destroy, and the swapchain hot-swap it triggers connects
+    // the display surface without ever releasing that connection — the next
+    // chain's output connect is then refused ("Surface has been connect")
+    // while the VPE API still reports success, so the video plays black.
+    // mpv is about to be destroyed anyway; let it keep its current (VPE
+    // input) window until terminate_destroy cleans everything up.
+    if (ctx.vpe.active) {
+        vpe_sr::StopChain(ctx.vpe, "destroy");
+    }
     ctx.pendingLoad = false;
     ctx.commandLoopRunning = false;
     {

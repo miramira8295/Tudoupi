@@ -175,9 +175,10 @@ export class MpvControlPlayer {
     this.sourceGammaName = this.controller.getProperty('video-params/gamma');
     this.sourcePrimariesName = this.controller.getProperty('video-params/primaries');
     this.targetGammaName = this.controller.getProperty('video-target-params/gamma');
-    // 华为超分 HDR 门控：HDR 片源经 VPE 链路会丢失 HDR 送显标签，自动停用；回到 SDR 自动恢复。
-    // 硬解与软解（如 AV1/VP9）均允许走 VPE。
-    const srEffective = this.srWanted && !HdrSupport.isHdrTransfer(this.sourceGammaName);
+    // 华为超分门控：HDR 片源经 VPE 链路会丢失 HDR 送显标签；软解（hwdec-current === 'no'，
+    // 如无 AV1/VP9 硬解的机型播高分辨率）经 VPE 会不出画面；两者均自动停用，回到硬解 SDR 自动恢复。
+    const softDecode = this.decoderName === 'no';
+    const srEffective = this.srWanted && !softDecode && !HdrSupport.isHdrTransfer(this.sourceGammaName);
     if (srEffective !== this.srEngaged) {
       this.srEngaged = srEffective;
       this.controller.setSuperResolutionEnabled(srEffective);
@@ -224,8 +225,16 @@ export class MpvControlPlayer {
     this.background?.reportTimeline(this.clock);
     if (this.clock - this.lastLog >= 3) {
       this.lastLog = this.clock;
-      hilog.info(0, TAG, 'Position %{public}d ms, dropped frames %{public}d',
-        Math.round(this.clock * 1000), this.droppedCount);
+      // 帧计数诊断（原始字符串，空串=属性不支持，'0'=无帧）：displayed 攀升说明 mpv 持续
+      // 向（VPE 输入/显示）surface 送帧，黑屏瓶颈在 VPE 侧；恒为 '0' 则 VO 首帧未呈现。
+      const displayedFrames = this.controller.getProperty('displayed-frame-count');
+      const decodedFrames = this.controller.getProperty('decoded-frame-count');
+      const voName = this.controller.getProperty('current-vo');
+      const gpuContext = this.controller.getProperty('current-gpu-context');
+      hilog.info(0, TAG,
+        'Position %{public}d ms, displayed %{public}s, decoded %{public}s, dropped %{public}d, vo %{public}s/%{public}s, hwdec %{public}s',
+        Math.round(this.clock * 1000), displayedFrames, decodedFrames, this.droppedCount, voName,
+        gpuContext, this.decoderName);
     }
   }
 

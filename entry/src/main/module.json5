@@ -14,7 +14,7 @@
       "srcEntry": "./ets/EntryAbility.ets",
       "icon": "$media:tudoupi_icon",
       "label": "$string:app_name",
-      "startWindowIcon": "$media:tudoupi_icon",
+      "startWindowIcon": "$media:start_window_blank",
       "startWindowBackground": "$color:launch_background",
       "exported": true,
       "backgroundModes": ["audioPlayback"],

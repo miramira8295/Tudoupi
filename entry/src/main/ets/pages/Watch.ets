@@ -586,6 +586,8 @@ export struct WatchPage {
   @State @Watch('onCommentsListChanged') comments: WebComment[] = [];
   @State commentsOpen: boolean = false;
   @State infoTab: number = 0;
+  @State infoTabsIndex: number = 0;
+  private infoTabsController: TabsController = new TabsController();
   @State replyParent: WebComment | undefined = undefined;
   @State @Watch('onRepliesListChanged') replies: WebComment[] = [];
   @State repliesHasMore: boolean = false;
@@ -1014,7 +1016,8 @@ export struct WatchPage {
       return;
     }
     const wantsComments = (!this.commentCount || this.comments.length === 0) && !this.commentNotice;
-    if (attempt < 16 && (!this.title || !this.channel || !this.channelAvatar || !this.likes || !this.videoAspectKnown || wantsComments)) {
+    if (attempt < 16 && (!this.title || !this.channel || !this.channelAvatar || !this.likes || !this.videoAspectKnown
+      || (!this.views && !this.liveChat) || wantsComments)) {
       this.detailTimer = setTimeout(() => this.loadDetails(generation, attempt + 1), 650);
     }
   }
@@ -1040,7 +1043,7 @@ export struct WatchPage {
     this.disliked = details.disliked;
     this.liveChat = details.liveChat;
     this.related = details.related;
-    this.views = details.views;
+    this.views = details.views || this.views;
     if (details.videoAspect > 0 && Number.isFinite(details.videoAspect)) {
       this.videoAspectKnown = true;
       this.videoAspect = details.videoAspect;
@@ -1662,7 +1665,7 @@ export struct WatchPage {
       this.openComments();
       return;
     }
-    this.switchInfoTab(1);
+    this.selectInfoTab(1);
   }
 
   private closeComments(): void {
@@ -1676,6 +1679,30 @@ export struct WatchPage {
     this.commentsRetry = false;
   }
 
+  /** Tabs 可见页序号 → 逻辑标签：非直播时无直播聊天页，序号 2 对应逻辑标签 3(推荐)。 */
+  private infoTabOfIndex(index: number): number {
+    return this.liveChat || index < 2 ? index : index + 1;
+  }
+
+  /** 逻辑标签 → Tabs 可见页序号。 */
+  private indexOfInfoTab(tab: number): number {
+    return this.liveChat || tab < 2 ? tab : tab - 1;
+  }
+
+  /** 标签点击入口：Tabs 已挂载时走 changeIndex 动画切换（onChange 里同步状态）；否则直接切状态。 */
+  private selectInfoTab(tab: number): void {
+    if (tab === this.infoTab) {
+      return;
+    }
+    try {
+      this.infoTabsController.changeIndex(this.indexOfInfoTab(tab));
+      return;
+    } catch (_) {
+      // Tabs 未挂载（全屏/最小化）：直接切状态，infoTabsIndex 由 switchInfoTab 对齐，重新挂载时恢复。
+    }
+    this.switchInfoTab(tab);
+  }
+
   /** 详情区标签页切换：0 简介 / 1 评论 / 2 直播聊天 / 3 推荐；离开评论/直播页时停止其轮询。 */
   private switchInfoTab(tab: number): void {
     if (tab === this.infoTab) {
@@ -1683,6 +1710,7 @@ export struct WatchPage {
     }
     const previous = this.infoTab;
     this.infoTab = tab;
+    this.infoTabsIndex = this.indexOfInfoTab(tab);
     if (previous === 1 && tab !== 1) {
       this.closeComments();
     }
@@ -3043,10 +3071,15 @@ export struct WatchPage {
    * 门控：主内容在播（state=1 且非贴片）才取种子，避免广告期 SSAI 请求混入。
    */
   private tryStartSabrSession(generation: number, sample: PlayerState | undefined): void {
+    // shorts 会被 YouTube 302 到 /shorts/<id>，该页可能无 videoLinkPlayer/#movie_player，
+    // 页面播放器确认（sample）不可得或未就绪时不作为门控，直接进种子捕获：
+    // 种子解码自带校验，shorts 无贴片，误启动风险由 startSabrSession 的失败回落兜底。
+    const shortsLoose = this.initialVideo.shorts && !(sample?.adInfo) &&
+      (sample === undefined || !sample.ready);
     if (this.sabrSession || this.sabrStarting || this.sabrFailed || this.relay || this.usingFragments ||
       this.inBackground || this.standby || this.officialControls || this.params?.localPath ||
       !this.nativeSurfaceId || AppStorage.get<string>('mseSource') !== 'rolling' ||
-      !sample || sample.state !== 1 || sample.seconds < 0.3 || !!sample.adInfo) {
+      (!shortsLoose && (!sample || sample.state !== 1 || sample.seconds < 0.3 || !!sample.adInfo))) {
       return;
     }
     this.sabrStarting = true;
@@ -3318,28 +3351,22 @@ export struct WatchPage {
     }
   }
 
-  /** 按当前渲染高度在可选清晰度中降/升一档；升到顶时恢复"自动"。 */
+  /** 相对当前档位在可选清晰度中降/升一档（菜单按画质从高到低排序）；升到顶时恢复"自动"。 */
   private adjustLiveQuality(direction: number): void {
     if (!this.params?.id || this.supportedQualities.length === 0 || this.nativeVideoHeight <= 0) {
       return;
     }
-    const height = this.nativeVideoHeight;
+    const currentIndex = this.currentQualityIndex();
+    if (currentIndex < 0) {
+      return;
+    }
     let target: SettingChoice | undefined = undefined;
     if (direction < 0) {
-      for (const option of this.supportedQualities) {
-        const level = Number.parseInt(option.label) || 0;
-        if (level > 0 && level < height) {
-          target = option;
-          break;
-        }
-      }
+      target = currentIndex + 1 < this.supportedQualities.length
+        ? this.supportedQualities[currentIndex + 1] : undefined;
     } else {
-      for (let i = this.supportedQualities.length - 1; i >= 0; i--) {
-        const level = Number.parseInt(this.supportedQualities[i].label) || 0;
-        if (level > height) {
-          target = this.supportedQualities[i];
-          break;
-        }
+      if (currentIndex > 0) {
+        target = this.supportedQualities[currentIndex - 1];
       }
       if (!target) {
         // 已是最高档且网络稳定：恢复自动画质。
@@ -4160,7 +4187,7 @@ export struct WatchPage {
     } else if (!this.initialVideo.shorts) {
       if (this.commentsOpen && this.infoTab !== 1) {
         // 从全屏返回时把仍在查看的评论带回标签页布局。
-        this.infoTab = 1;
+        this.switchInfoTab(1);
       } else if (!this.commentsOpen && this.infoTab === 1) {
         // 全屏前收起的评论标签页：恢复加载。
         this.openComments();
@@ -5358,8 +5385,6 @@ export struct WatchPage {
           }, (size: number) => size.toString())
         }.width('100%')
       }
-      Button(tr('管理字幕', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).height(36).fontSize(13)
-        .fontColor(this.accent).onClick(() => this.openOfficialVideo())
     }.width(252).padding(14)
   }
 
@@ -5367,11 +5392,61 @@ export struct WatchPage {
     return this.requestedQuality || (AppStorage.get<string>('playbackQuality') ?? DEFAULT_QUALITY);
   }
 
-  /** 当前渲染高度对应的菜单标签（带帧率/HDR），找不到时退回纯高度。 */
+  /**
+   * 当前渲染流对应的片源格式：竖屏视频渲染高度（长边）与档位名（短边）不同，
+   * 不能拿渲染高度直接对档位标签，须按高度回查片源格式再定档位。
+   */
+  private currentVideoFormat(): StreamVideoFormat | undefined {
+    if (this.nativeVideoHeight <= 0 || this.sabrVideoFormats.length === 0) {
+      return undefined;
+    }
+    const matched = this.sabrVideoFormats.filter(
+      fmt => fmt.height === this.nativeVideoHeight);
+    if (matched.length === 0) {
+      return undefined;
+    }
+    if (matched.length > 1) {
+      // 同高度多桶（帧率/HDR/编码并存）时优先与正在渲染的帧率一致。
+      const native = this.nativeControl;
+      if (native instanceof MpvControlPlayer) {
+        const fps = native.fps();
+        if (fps > 0) {
+          const bucket = normalizeFpsBucket(fps);
+          const fpsMatched = matched.filter(fmt => normalizeFpsBucket(fmt.fps) === bucket);
+          if (fpsMatched.length > 0) {
+            return fpsMatched[0];
+          }
+        }
+      }
+    }
+    return matched[0];
+  }
+
+  /** 当前播放档位在画质菜单中的下标；解析不出时返回 -1。 */
+  private currentQualityIndex(): number {
+    const fmt = this.currentVideoFormat();
+    if (fmt) {
+      const key = `fmt:${fmt.quality}:${normalizeFpsBucket(fmt.fps)}:${fmt.hdr ? 1 : 0}`;
+      const idx = this.supportedQualities.findIndex(option => option.value === key);
+      if (idx >= 0) {
+        return idx;
+      }
+    }
+    return this.supportedQualities.findIndex(
+      option => Number.parseInt(option.label) === this.nativeVideoHeight);
+  }
+
+  /** 当前渲染流对应的菜单标签（带帧率/HDR），找不到时退回档位名或纯高度。 */
   private currentQualityLabel(): string {
-    const option = this.supportedQualities.find(
-      item => Number.parseInt(item.label) === this.nativeVideoHeight);
-    return option ? option.label : this.nativeVideoHeight.toString() + 'p';
+    const idx = this.currentQualityIndex();
+    if (idx >= 0) {
+      return this.supportedQualities[idx].label;
+    }
+    const fmt = this.currentVideoFormat();
+    if (fmt) {
+      return STREAM_QUALITIES.find(option => option.value === fmt.quality)?.label ?? fmt.quality;
+    }
+    return this.nativeVideoHeight.toString() + 'p';
   }
 
   private choosePlaybackQuality(value: string): void {
@@ -5381,8 +5456,8 @@ export struct WatchPage {
     }
     const native = this.nativeControl;
     const position = this.nativeVisible ? native?.currentTime() ?? this.playbackTime : this.playbackTime;
-    const resolution = this.nativeVideoHeight.toString() + 'p';
-    const current = this.supportedQualities.find(option => option.label === resolution)?.value;
+    const currentIndex = this.currentQualityIndex();
+    const current = currentIndex >= 0 ? this.supportedQualities[currentIndex].value : undefined;
     if (!value.startsWith('fmt:') && current === value) {
       this.requestedQuality = value;
       return;
@@ -5688,9 +5763,8 @@ export struct WatchPage {
     if (!task || !id) {
       return;
     }
-    const matchedOption = this.supportedQualities.find(
-      option => (Number.parseInt(option.label) || 0) === this.nativeVideoHeight);
-    const quality = baseQualityOf(matchedOption?.value ?? '');
+    const currentIndex = this.currentQualityIndex();
+    const quality = baseQualityOf(currentIndex >= 0 ? this.supportedQualities[currentIndex].value : '');
     const height = nominalHeightOfQuality(quality);
     try {
       this.downloadController.loadUrl(youtubeLocalizedUrl(EMBED_ORIGIN + '/watch?v=' + id +
@@ -5784,7 +5858,7 @@ export struct WatchPage {
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
-  /** 详情区单个标签：文字 + 选中指示条。 */
+  /** 详情区单个标签：文字 + 选中指示条（指示条固定尺寸，仅用 opacity/scale 渲染属性动画，零布局开销）。 */
   @Builder
   infoTabItem(label: string, tab: number, spoken: string) {
     Column({ space: 5 }) {
@@ -5793,14 +5867,16 @@ export struct WatchPage {
         .fontColor(this.infoTab === tab ? INK : SECONDARY)
         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       Column()
-        .width(this.infoTab === tab ? 20 : 6)
+        .width(20)
         .height(3)
         .borderRadius(1.5)
-        .backgroundColor(this.infoTab === tab ? this.accent : Color.Transparent)
+        .backgroundColor(this.accent)
+        .opacity(this.infoTab === tab ? 1 : 0)
+        .scale({ x: this.infoTab === tab ? 1 : 0.3 })
         .animation({ duration: 200, curve: Curve.EaseOut })
     }.layoutWeight(1).height(46).justifyContent(FlexAlign.Center)
       .accessibilityText(spoken + (this.infoTab === tab ? tr('，已选中', this.uiLocale) : ''))
-      .onClick(() => this.switchInfoTab(tab))
+      .onClick(() => this.selectInfoTab(tab))
   }
 
   /** B 站风格标签栏：简介 / 评论 N / 直播聊天(直播时) / 推荐。 */
@@ -6058,15 +6134,31 @@ export struct WatchPage {
   videoInfo() {
     Column() {
       this.infoTabBar()
-      if (this.infoTab === 0 || (this.infoTab === 2 && !this.liveChat)) {
-        this.descTab()
-      } else if (this.infoTab === 1) {
-        this.commentsPanel(false)
-      } else if (this.infoTab === 2) {
-        this.liveChatPanel(false)
-      } else {
-        this.relatedTab()
-      }
+      Tabs({ index: this.infoTabsIndex, controller: this.infoTabsController }) {
+        TabContent() {
+          Column() {
+            this.descTab()
+          }.width('100%').height('100%')
+        }
+        TabContent() {
+          Column() {
+            this.commentsPanel(false)
+          }.width('100%').height('100%')
+        }
+        if (this.liveChat) {
+          TabContent() {
+            Column() {
+              this.liveChatPanel(false)
+            }.width('100%').height('100%')
+          }
+        }
+        TabContent() {
+          Column() {
+            this.relatedTab()
+          }.width('100%').height('100%')
+        }
+      }.width('100%').layoutWeight(1).barHeight(0).scrollable(true)
+        .onChange((index: number) => { this.switchInfoTab(this.infoTabOfIndex(index)); })
     }.width('100%').layoutWeight(1)
   }
 
@@ -6157,16 +6249,20 @@ export struct WatchPage {
     Column({ space: 6 }) {
       Row() {
         Text(tr('回复 ', this.uiLocale) + this.replyDraftTo?.author).fontSize(12).fontColor(SECONDARY).layoutWeight(1).maxLines(1)
-        Button(tr('取消', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).height(32).fontColor(SECONDARY)
+        Button(tr('取消', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).fontSize(13).height(32)
+          .padding({ left: 16, right: 16 }).fontColor(SECONDARY)
           .onClick(() => this.cancelReply())
       }.width('100%')
       Row({ space: 8 }) {
-        TextArea({ placeholder: tr('写回复', this.uiLocale), text: this.replyDraft }).layoutWeight(1).height(42).fontSize(14)
-          .maxLength(10000).onChange(value => { this.replyDraft = value; })
-        Button(tr('发送', this.uiLocale), { type: ButtonType.Capsule }).height(36).fontSize(13).backgroundColor(this.accent)
-          .enabled(Boolean(this.replyDraft.trim()) && !this.commentActionBusy).onClick(() => this.submitReply())
+        TextInput({ placeholder: tr('写回复', this.uiLocale), text: this.replyDraft })
+          .layoutWeight(1).height(40).fontSize(14).backgroundColor(PALE)
+          .onChange(value => { this.replyDraft = value; })
+          .onSubmit(() => { this.submitReply(); })
+        Button(tr('发送', this.uiLocale), { type: ButtonType.Capsule }).height(36).fontSize(13)
+          .padding({ left: 16, right: 16 }).backgroundColor(this.accent)
+          .enabled(Boolean(this.replyDraft.trim()) && !this.commentActionBusy).onClick(() => { this.submitReply(); })
       }.width('100%')
-    }.width('100%').padding({ left: 16, right: 16, bottom: 8 })
+    }.width('100%')
   }
 
   /** 评论区顶层"发表评论"编辑器：文本 + 发送，经隐藏 watch 页 simplebox 代发。 */
@@ -6175,16 +6271,20 @@ export struct WatchPage {
     Column({ space: 6 }) {
       Row() {
         Text(tr('发表评论', this.uiLocale)).fontSize(12).fontColor(SECONDARY).layoutWeight(1)
-        Button(tr('取消', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).height(32).fontColor(SECONDARY)
+        Button(tr('取消', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).fontSize(13).height(32)
+          .padding({ left: 16, right: 16 }).fontColor(SECONDARY)
           .onClick(() => this.cancelComment())
       }.width('100%')
       Row({ space: 8 }) {
-        TextArea({ placeholder: tr('发表公开评论', this.uiLocale), text: this.commentDraft }).layoutWeight(1).height(42).fontSize(14)
-          .maxLength(10000).onChange(value => { this.commentDraft = value; })
-        Button(tr('发送', this.uiLocale), { type: ButtonType.Capsule }).height(36).fontSize(13).backgroundColor(this.accent)
+        TextInput({ placeholder: tr('发表公开评论', this.uiLocale), text: this.commentDraft })
+          .layoutWeight(1).height(40).fontSize(14).backgroundColor(PALE)
+          .onChange(value => { this.commentDraft = value; })
+          .onSubmit(() => { this.submitComment(); })
+        Button(tr('发送', this.uiLocale), { type: ButtonType.Capsule }).height(36).fontSize(13)
+          .padding({ left: 16, right: 16 }).backgroundColor(this.accent)
           .enabled(Boolean(this.commentDraft.trim()) && !this.commentActionBusy).onClick(() => { this.submitComment(); })
       }.width('100%')
-    }.width('100%').padding({ left: 16, right: 16, bottom: 8 })
+    }.width('100%')
   }
 
   @Builder
@@ -6248,6 +6348,9 @@ export struct WatchPage {
                   this.commentComposeOpen = true;
                 })
             }
+            if (this.commentComposeOpen) {
+              this.commentComposer()
+            }
             ForEach(this.comments, (comment: WebComment) => {
               this.commentRow(comment, false)
             }, (comment: WebComment) => comment.id + comment.repliesLabel + comment.likes + comment.liked + comment.disliked)
@@ -6268,9 +6371,15 @@ export struct WatchPage {
           Scroll(this.repliesScroller) {
             Column({ space: 16 }) {
               this.commentRow(this.replyParent, false)
+              if (this.replyDraftTo && this.replyDraftTo.id === this.replyParent.id) {
+                this.replyComposer()
+              }
               Column() {
                 ForEach(this.replies, (reply: WebComment, index: number) => {
                   this.replyBranch(reply, index === this.replies.length - 1 && !this.repliesHasMore)
+                  if (this.replyDraftTo && this.replyDraftTo.id === reply.id) {
+                    this.replyComposer()
+                  }
                 }, (reply: WebComment, index: number) => reply.id + reply.likes + reply.liked + reply.disliked +
                   (index === this.replies.length - 1 && !this.repliesHasMore))
                 this.commentsFooter(this.replies.length, this.repliesHasMore, true)
@@ -6287,11 +6396,6 @@ export struct WatchPage {
       if (this.commentFeedback) {
         Text(this.commentFeedback).width('100%').fontSize(12).fontColor(SECONDARY)
           .padding({ left: 16, bottom: 5 })
-      }
-      if (this.replyDraftTo) {
-        this.replyComposer()
-      } else if (this.commentComposeOpen) {
-        this.commentComposer()
       }
     }.width('100%').layoutWeight(1).backgroundColor($r('app.color.page_surface'))
   }

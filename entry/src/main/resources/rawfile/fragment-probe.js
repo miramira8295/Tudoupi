@@ -9,8 +9,11 @@
     parent !== window && new URLSearchParams(location.search).get('origin') === appOrigin;
   const isPlayer = parent === window && (location.href === testPage ||
     (location.origin === appOrigin && location.pathname === '/watch-player'));
+  // /watch?v=<shortId> 在手机 UA 下被 YouTube 302 到 /shorts/<shortId>，
+  // 源页面判定需同时覆盖两种路径，否则探针在 shorts 页不装 videoLinkPlayer。
   const isWatchSource = parent === window && location.origin === 'https://www.youtube.com' &&
-    location.pathname === '/watch' && globalThis.appWatchSource === true;
+    (location.pathname === '/watch' || /^\/shorts\/[A-Za-z0-9_-]+$/.test(location.pathname)) &&
+    globalThis.appWatchSource === true;
   if (!isClip && !isPlayer && !isWatchSource) return;
 
   // Startup diagnostics: attribute the tap-to-first-frame time to page load,

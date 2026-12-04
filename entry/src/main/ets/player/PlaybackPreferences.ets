@@ -5,16 +5,16 @@ export interface SettingChoice {
 
 export const DEFAULT_QUALITY = 'hd1080';
 export const QUALITY_CHOICES: SettingChoice[] = [
-  { value: 'highres', label: '8K · 4320p' },
-  { value: 'hd2160', label: '4K · 2160p' },
+  { value: 'auto', label: '自动' },
+  { value: 'highres', label: '4320p' },
+  { value: 'hd2160', label: '2160p' },
   { value: 'hd1440', label: '1440p' },
-  { value: 'hd1080', label: '高清 · 1080p' },
+  { value: 'hd1080', label: '1080p' },
   { value: 'hd720', label: '720p' },
   { value: 'large', label: '480p' },
   { value: 'medium', label: '360p' },
   { value: 'small', label: '240p' },
-  { value: 'tiny', label: '144p' },
-  { value: 'auto', label: '自动' }
+  { value: 'tiny', label: '144p' }
 ];
 export const STREAM_QUALITIES: SettingChoice[] = [
   { value: 'highres', label: '4320p' },

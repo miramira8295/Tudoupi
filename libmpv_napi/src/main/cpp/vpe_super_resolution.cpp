@@ -2,11 +2,13 @@
 
 #include "diag_log.h"
 
+#include <atomic>
 #include <dlfcn.h>
 #include <hilog/log.h>
 #include <native_window/external_window.h>
 #include <mutex>
 #include <new>
+#include <unistd.h>
 
 namespace vpe_sr {
 
@@ -185,6 +187,11 @@ napi_value ProbeVideoSuperResolution(napi_env env, napi_callback_info /*info*/)
     return result;
 }
 
+// Process-wide input-pipeline state, decided once by VerifyInputPipeline and
+// consulted by StartChain / IsSupported afterwards.
+std::atomic<bool> gPipelineVerified{false};
+std::atomic<bool> gPipelineDead{false};
+
 } // namespace
 
 bool IsSupported()
@@ -207,7 +214,9 @@ bool IsSupported()
                      supported ? "supported" : "unsupported", error);
         mpv_diag::Log("VPE probe: %s (create=%d)", supported ? "supported" : "unsupported", error);
     });
-    return supported;
+    // Create succeeding only proves the client API surface: once the input
+    // pipeline was proven dead, report unsupported from here on.
+    return supported && !gPipelineDead.load();
 }
 
 bool StartChain(VpeChain& chain, uint64_t outputSurfaceId, void* onErrorContext,
@@ -215,6 +224,10 @@ bool StartChain(VpeChain& chain, uint64_t outputSurfaceId, void* onErrorContext,
 {
     if (chain.active) {
         return true;
+    }
+    if (gPipelineDead.load()) {
+        // Logged when the flag was set; the caller falls back to the direct path.
+        return false;
     }
     const VpeApi* api = GetVpeApi();
     if (api == nullptr || outputSurfaceId == 0 || onError == nullptr) {
@@ -348,6 +361,46 @@ void StopChain(VpeChain& chain, const char* reason)
     OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv",
                  "VPE: super-resolution chain stopped (%{public}s)", reason);
     mpv_diag::Log("VPE super-resolution chain stopped (%s)", reason);
+}
+
+bool VerifyInputPipeline(VpeChain& chain)
+{
+    OHNativeWindow* window = static_cast<OHNativeWindow*>(chain.inputWindow);
+    if (!chain.active || window == nullptr) {
+        return false;
+    }
+    if (gPipelineDead.load()) {
+        return false;
+    }
+    if (gPipelineVerified.load()) {
+        return true;
+    }
+    OHNativeWindowBuffer* buffer = nullptr;
+    int fenceFd = -1;
+    const int32_t error = OH_NativeWindow_NativeWindowRequestBuffer(window, &buffer, &fenceFd);
+    if (error != 0 || buffer == nullptr) {
+        // The input queue has no live consumer: the VPE service never engaged
+        // (all client API calls still succeed). mpv would present into this
+        // dead queue and the user would see a black screen, so permanently
+        // disable the chain for this process and stay on the direct path.
+        gPipelineDead.store(true);
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0xFF00, "mpv",
+                     "VPE: input pipeline verification failed (request %{public}d), "
+                     "VPE disabled for this process", error);
+        mpv_diag::Log("VPE input pipeline verification failed (request %d), VPE disabled for this process",
+                      error);
+        return false;
+    }
+    // Queue is alive: close the acquire fence and hand the buffer straight
+    // back without rendering anything.
+    if (fenceFd >= 0) {
+        close(fenceFd);
+    }
+    OH_NativeWindow_NativeWindowAbortBuffer(window, buffer);
+    gPipelineVerified.store(true);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0xFF00, "mpv", "VPE: input pipeline verified live");
+    mpv_diag::Log("VPE input pipeline verified live");
+    return true;
 }
 
 void RegisterVpeProbeModule(napi_env env, napi_value exports)

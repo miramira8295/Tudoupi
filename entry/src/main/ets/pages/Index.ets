@@ -111,7 +111,9 @@ interface OpenSourceProject {
 
 const OPEN_SOURCE_PROJECTS: OpenSourceProject[] = [
   { name: 'YourPipe', author: 'Ember5843', desc: '为 HarmonyOS 打造的开源第三方视频客户端。',
-    url: 'https://github.com/Ember5843/YourPipe', symbol: $r('sys.symbol.rectangle_on_rectangle') }
+    url: 'https://github.com/Ember5843/YourPipe', symbol: $r('sys.symbol.rectangle_on_rectangle') },
+  { name: 'Qtube', author: 'llnode', desc: '本项目基于的开源上游项目。',
+    url: 'https://github.com/llnode/Qtube', symbol: $r('sys.symbol.play_round_triangle') }
 ];
 const COLOR_MODES: SettingChoice[] = [
   { label: '跟随系统', value: 'system' }, { label: '浅色', value: 'light' }, { label: '深色', value: 'dark' }
@@ -213,7 +215,9 @@ struct Index {
   @State proxyPass: string = '';
   @State proxyFallbackDirect: boolean = false;
   @State proxyTesting: boolean = false;
-  @State proxyMessage: string = '';
+  @State proxyLatencyMs: number = -1;
+  @State proxyLatencyFastestMs: number = -1;
+  @State proxyLatencyError: string = '';
   @State llmBaseUrl: string = 'https://api.siliconflow.cn';
   @State llmModel: string = 'THUDM/GLM-4-9B-0414';
   @State llmApiKey: string = '';
@@ -416,8 +420,11 @@ struct Index {
           this.hwCapSummary, `${hdrSupported}`, `${this.srSupported}`);
       } catch (_) {
       }
-      const sr = await this.appearance.get('srEnabled', this.srSupported);
-      this.srEnabled = this.srSupported && sr !== false;
+      // VPE 超分默认关（v2.0.4 产品行为）：native 桥接层已在 VPE 换链窗口期抑制
+      // colorspace hint，修复了开启状态下销毁 VPE 链路触发的 vo 线程 SIGABRT；
+      // 默认仍保持关闭，仅用户在设置中显式打开时启用。
+      const sr = await this.appearance.get('srEnabled', false);
+      this.srEnabled = this.srSupported && sr === true;
       const loginPlayback = await this.appearance.get('loginPlayback', true);
       this.loginPlayback = loginPlayback !== false;
       const autoTranslate = await this.appearance.get('autoTranslate', true);
@@ -589,7 +596,9 @@ struct Index {
   private persistProxy(): void {
     this.proxyTestGeneration++;
     this.proxyTesting = false;
-    this.proxyMessage = '';
+    this.proxyLatencyMs = -1;
+    this.proxyLatencyFastestMs = -1;
+    this.proxyLatencyError = '';
     const cfg = this.buildProxyConfig();
     NetworkProxyConfig.save(cfg);
     NetworkProxyConfig.applySystemAndProviders(cfg)
@@ -630,22 +639,23 @@ struct Index {
     return tr('已连接', this.uiLocale);
   }
 
+  /** 测试连接：3 次经代理探测 generate_204，平均/最快延迟显示在按钮上。 */
   private async runProxyTest(): Promise<void> {
     if (this.proxyTesting) {
       return;
     }
     if (!this.proxyEnabled) {
-      this.proxyMessage = tr('请先开启代理', this.uiLocale);
+      this.proxyLatencyError = tr('请先开启代理', this.uiLocale);
       return;
     }
     const cfg = this.buildProxyConfig();
     if (!cfg.isReady()) {
-      this.proxyMessage = tr('请先填写代理服务器地址和端口', this.uiLocale);
+      this.proxyLatencyError = tr('请先填写代理服务器地址和端口', this.uiLocale);
       return;
     }
     this.persistProxy();
     this.proxyTesting = true;
-    this.proxyMessage = tr('正在测试…', this.uiLocale);
+    this.proxyLatencyError = '';
     const generation = ++this.proxyTestGeneration;
     const revision = NetworkProxyConfig.getRevision();
     try {
@@ -654,35 +664,99 @@ struct Index {
         return;
       }
       if (NetworkProxyConfig.isDirectFallbackActive()) {
-        this.proxyMessage = tr('代理不可用，已自动切换为直连', this.uiLocale);
+        this.proxyLatencyError = tr('代理不可用，已自动切换为直连', this.uiLocale);
         NetworkProxyConfig.recordTestResult(false, revision);
         return;
       }
-      const response = await this.proxyProbe('https://www.youtube.com/generate_204');
-      if (generation !== this.proxyTestGeneration || revision !== NetworkProxyConfig.getRevision()) {
+      const samples: number[] = [];
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const startedAt = Date.now();
+        const response = await this.proxyProbe('https://www.youtube.com/generate_204');
+        if (generation !== this.proxyTestGeneration || revision !== NetworkProxyConfig.getRevision()) {
+          return;
+        }
+        if (response >= 200 && response < 400) {
+          samples.push(Date.now() - startedAt);
+        } else if (response === 407) {
+          this.proxyLatencyError = tr('代理认证失败，请检查用户名和密码', this.uiLocale);
+          NetworkProxyConfig.recordTestResult(false, revision);
+          return;
+        }
+      }
+      if (samples.length === 0) {
+        this.proxyLatencyError = tr('代理返回异常，无法测出延迟', this.uiLocale);
+        NetworkProxyConfig.recordTestResult(false, revision);
         return;
       }
-      if (response >= 200 && response < 400) {
-        this.proxyMessage = tr('连接成功', this.uiLocale);
-        NetworkProxyConfig.recordTestResult(true, revision);
-      } else if (response === 407) {
-        this.proxyMessage = tr('代理认证失败，请检查用户名和密码', this.uiLocale);
-        NetworkProxyConfig.recordTestResult(false, revision);
-      } else {
-        this.proxyMessage = tr('代理返回异常（', this.uiLocale) + response + '）';
-        NetworkProxyConfig.recordTestResult(false, revision);
+      let total = 0;
+      let fastest = samples[0];
+      for (const sample of samples) {
+        total += sample;
+        if (sample < fastest) {
+          fastest = sample;
+        }
       }
+      this.proxyLatencyMs = Math.round(total / samples.length);
+      this.proxyLatencyFastestMs = fastest;
+      NetworkProxyConfig.recordTestResult(true, revision);
     } catch (_) {
       if (generation !== this.proxyTestGeneration || revision !== NetworkProxyConfig.getRevision()) {
         return;
       }
-      this.proxyMessage = tr('连接失败，请检查代理设置与网络', this.uiLocale);
+      this.proxyLatencyError = tr('连接失败，请检查代理设置与网络', this.uiLocale);
       NetworkProxyConfig.recordTestResult(false, revision);
     } finally {
       if (generation === this.proxyTestGeneration) {
         this.proxyTesting = false;
       }
     }
+  }
+
+  /** 代理输入变化时清空旧延迟结果（按钮回到「测试连接」）。 */
+  private resetProxyLatency(): void {
+    this.proxyLatencyMs = -1;
+    this.proxyLatencyFastestMs = -1;
+    this.proxyLatencyError = '';
+  }
+
+  /** 「测试连接」按钮文案：检测中 / 错误 / 平均·最快延迟 / 默认。 */
+  private proxyButtonText(): string {
+    if (this.proxyTesting) {
+      return tr('检测中…', this.uiLocale);
+    }
+    if (this.proxyLatencyError) {
+      return this.proxyLatencyError;
+    }
+    if (this.proxyLatencyMs < 0 || this.proxyLatencyFastestMs < 0) {
+      return tr('测试连接', this.uiLocale);
+    }
+    return tr('平均 ', this.uiLocale) + this.proxyLatencyMs +
+      tr(' ms · 最快 ', this.uiLocale) + this.proxyLatencyFastestMs + ' ms';
+  }
+
+  /** 按钮文字配色：出错红；按平均延迟 ≤300ms 绿、≤800ms 橙、更高红；默认白。 */
+  private proxyButtonTextColor(): ResourceColor {
+    if (this.proxyLatencyError) {
+      return '#E8404A';
+    }
+    if (this.proxyTesting || this.proxyLatencyMs < 0) {
+      return SURFACE;
+    }
+    if (this.proxyLatencyMs <= 300) {
+      return '#34C759';
+    }
+    if (this.proxyLatencyMs <= 800) {
+      return '#FF9500';
+    }
+    return '#E8404A';
+  }
+
+  /** 按钮底色：显示结果/错误时浅色承载彩色文字，其余保持主题色。 */
+  private proxyButtonBgColor(): ResourceColor {
+    if (!this.proxyTesting && (this.proxyLatencyError || this.proxyLatencyMs >= 0)) {
+      return LIGHT;
+    }
+    return this.accent;
   }
 
   private loadSubtitleLlmConfig(): void {
@@ -2261,7 +2335,7 @@ struct Index {
               .padding({ left: 14, right: 14 })
               .onChange((value: string) => {
                 this.proxyHost = value.trim();
-                this.proxyMessage = '';
+                this.resetProxyLatency();
               })
               .onSubmit(() => this.persistProxy())
             TextInput({ text: this.proxyPort, placeholder: '7890' })
@@ -2271,7 +2345,7 @@ struct Index {
                 const port = parseInt(value, 10);
                 this.proxyPort = Number.isFinite(port) && port > 0
                   ? `${Math.min(65535, port)}` : value.replace(/[^0-9]/g, '');
-                this.proxyMessage = '';
+                this.resetProxyLatency();
               })
               .onSubmit(() => this.persistProxy())
             Text(tr('示例：HTTP 或 SOCKS5 代理的地址与端口，如 127.0.0.1:7890。', this.uiLocale))
@@ -2282,7 +2356,7 @@ struct Index {
               .padding({ left: 14, right: 14 })
               .onChange((value: string) => {
                 this.proxyUser = value;
-                this.proxyMessage = '';
+                this.resetProxyLatency();
               })
               .onSubmit(() => this.persistProxy())
             Text(tr('密码（可选）', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 8 })
@@ -2291,18 +2365,16 @@ struct Index {
               .padding({ left: 14, right: 14 }).type(InputType.Password)
               .onChange((value: string) => {
                 this.proxyPass = value;
-                this.proxyMessage = '';
+                this.resetProxyLatency();
               })
               .onSubmit(() => this.persistProxy())
-            Button(this.proxyTesting ? tr('正在测试…', this.uiLocale) : tr('测试连接', this.uiLocale),
+            Button(this.proxyButtonText(),
               { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-              .width('100%').height(46).fontSize(15).backgroundColor(this.accent).fontColor(SURFACE)
+              .width('100%').height(46).fontSize(15)
+              .backgroundColor(this.proxyButtonBgColor()).fontColor(this.proxyButtonTextColor())
               .enabled(!this.proxyTesting)
               .onClick(() => this.runProxyTest())
               .margin({ top: 10 })
-            if (this.proxyMessage) {
-              Text(this.proxyMessage).fontSize(13).fontColor(MUTED).width('100%')
-            }
             if (this.settingsMessage) {
               Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
             }
@@ -2439,10 +2511,15 @@ struct Index {
             Text(tr('参考的项目信息', this.uiLocale)).fontSize(13).fontColor(MUTED)
               .width('100%').padding({ left: 12, top: 14 })
             Column() {
-              this.aboutInfoRow('开源项目', 'YourPipe',
+              this.aboutInfoRow('开源项目', 'YourPipe / Qtube',
                 () => this.appearanceRoutes.pushPathByName(OSS_ROUTE, undefined))
-              Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 14 })
-              this.aboutInfoRow('Qtube', 'llnode/Qtube', () => this.openAboutLink('https://github.com/llnode/Qtube'))
+            }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
+              .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+
+            Text(tr('鸣谢', this.uiLocale)).fontSize(13).fontColor(MUTED)
+              .width('100%').padding({ left: 12, top: 14 })
+            Column() {
+              this.aboutInfoRow('TG大佬', '性感小裤衩', () => this.copyAboutText('性感小裤衩'))
             }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
               .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
 

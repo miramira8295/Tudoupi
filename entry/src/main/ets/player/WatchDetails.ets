@@ -161,7 +161,10 @@ export function readWatchDetails(id: string): string {
       liveChat: Boolean(document.querySelector('ytd-live-chat-frame:not([hidden])')),
       channel: label(document.querySelector('ytd-watch-metadata ytd-video-owner-renderer #channel-name')),
       views: label(document.querySelector('ytd-watch-metadata ytd-watch-info-text'))
-        || label(document.querySelector('ytd-watch-info-text'))
+        || label(document.querySelector('ytd-watch-info-text, yt-watch-info-text'))
+        || (window.ytInitialData?.contents?.twoColumnWatchNextResults?.results?.results?.contents || [])
+          .map(row => row?.videoPrimaryInfoRenderer?.viewCount?.videoViewCountRenderer?.viewCount?.simpleText)
+          .find(Boolean)
         || (window.ytInitialPlayerResponse?.videoDetails?.viewCount
           ? Number(window.ytInitialPlayerResponse.videoDetails.viewCount).toLocaleString() : ''),
       likes: count(label(like)) || count(like?.getAttribute('aria-label')),

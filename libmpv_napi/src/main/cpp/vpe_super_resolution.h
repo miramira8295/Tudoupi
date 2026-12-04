@@ -52,6 +52,19 @@ bool StartChain(VpeChain& chain, uint64_t outputSurfaceId, void* onErrorContext,
 /** Stop and release the chain from any state; resets it to inactive. */
 void StopChain(VpeChain& chain, const char* reason);
 
+/**
+ * Verify the VPE input surface has a live consumer before mpv's Vulkan
+ * swapchain attaches to it: request one buffer and abort it straight back
+ * (no frame is rendered). On firmware where the VPE client API calls all
+ * succeed but the service-side pipeline never engages, the request fails
+ * (GSERROR_INTERNAL) and mpv would otherwise present into a dead queue
+ * (black screen). The outcome is cached per process: a failure permanently
+ * disables the chain (StartChain/IsSupported return false afterwards), a
+ * success skips later verifications. Call on the command loop thread while
+ * the chain is active.
+ */
+bool VerifyInputPipeline(VpeChain& chain);
+
 /** Exposes NAPI: probeVideoSuperResolution() -> boolean (cached probe). */
 void RegisterVpeProbeModule(napi_env env, napi_value exports);
 
